@@ -131,3 +131,6 @@ struct Journal(Movable, Store):
 
     def commit(mut self) raises:
         pass
+
+    def rollback(mut self) raises:
+        pass

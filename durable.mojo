@@ -4,6 +4,7 @@ Replay model (same as DBOS): a workflow re-runs from the top after a crash; each
 step first asks the journal for a recorded output and returns it instead of
 re-running side effects.
 """
+from std.collections import Dict
 from store import Store
 
 
@@ -44,6 +45,30 @@ struct DurableObject:
         if v:
             return v.value()
         return default
+
+    def get_many[S: Store](
+        self, journal: S, keys: List[String]
+    ) raises -> Dict[String, String]:
+        """Values for the keys that are set; unset keys are omitted."""
+        var out = Dict[String, String]()
+        for k in keys:
+            var v = journal.get(self.name, self.id, k)
+            if v:
+                out[k] = v.value()
+        return out^
+
+    def set_many[S: Store](
+        self, mut journal: S, values: Dict[String, String]
+    ) raises:
+        """All values commit in one transaction: readers see all of them or none."""
+        journal.begin()
+        try:
+            for e in values.items():
+                journal.set(self.name, self.id, e.key, e.value)
+            journal.commit()
+        except e:
+            journal.rollback()
+            raise Error(String(e))
 
     def keys[S: Store](self, journal: S) raises -> List[String]:
         return journal.keys(self.name, self.id)

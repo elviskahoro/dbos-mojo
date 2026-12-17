@@ -1,4 +1,4 @@
-"""SQL backend over Python DB-API drivers: Turso (`pyturso`) or Postgres (`psycopg`).
+"""Durable-object store over Python DB-API drivers: Turso (`pyturso`) or Postgres (`psycopg`).
 
 `Db("sqlite:/path.db")` (prefix `sqlite:`, 7 bytes) / `Db("sqlite::memory:")` use Turso; `Db("postgresql://...")` uses
 Postgres. SQL is written once with `?` placeholders and only uses constructs valid in both
@@ -65,22 +65,7 @@ struct Db(Copyable, Store):
         )
         ddl.append(
             "CREATE TABLE IF NOT EXISTS step_output(wf TEXT, step INTEGER, name TEXT,"
-            " output TEXT, error TEXT, PRIMARY KEY(wf, step))"
-        )
-        ddl.append(
-            "CREATE TABLE IF NOT EXISTS workflow_status(id TEXT PRIMARY KEY, name TEXT,"
-            " status TEXT, input TEXT, output TEXT, error TEXT, queue TEXT,"
-            " priority INTEGER DEFAULT 0, dedup_id TEXT, created_at BIGINT, started_at BIGINT,"
-            " updated_at BIGINT, deadline BIGINT, recovery_attempts INTEGER DEFAULT 0,"
-            " parent_id TEXT, executor_id TEXT)"
-        )
-        ddl.append(
-            "CREATE TABLE IF NOT EXISTS notifications(seq BIGINT PRIMARY KEY,"
-            " dest TEXT, topic TEXT, message TEXT, created_at BIGINT)"
-        )
-        ddl.append(
-            "CREATE TABLE IF NOT EXISTS workflow_events(wf TEXT, key TEXT, value TEXT,"
-            " PRIMARY KEY(wf, key))"
+            " output TEXT, PRIMARY KEY(wf, step))"
         )
         for s in ddl:
             _ = self.conn.execute(s)
@@ -134,7 +119,7 @@ struct Db(Copyable, Store):
     def step_output(self, wf: String, step: Int) -> Optional[String]:
         try:
             var rows = self.query(
-                "SELECT output FROM step_output WHERE wf=? AND step=? AND error IS NULL",
+                "SELECT output FROM step_output WHERE wf=? AND step=?",
                 Python.tuple(wf, step),
             )
             if Int(py=len(rows)) == 0:
