@@ -6,6 +6,7 @@ re-running side effects.
 """
 from std.collections import Dict
 from store import Store
+from codec import Codec
 
 
 struct Workflow(Movable):
@@ -69,6 +70,26 @@ struct DurableObject:
         except e:
             journal.rollback()
             raise Error(String(e))
+
+    def get_as[C: Codec, S: Store](
+        self, journal: S, key: String
+    ) raises -> Optional[C.T]:
+        """Typed read: None if the key is unset; raises if the stored text does not decode as C.T."""
+        var v = journal.get(self.name, self.id, key)
+        if not v:
+            return None
+        return C.decode(v.value())
+
+    def set_as[C: Codec, S: Store](
+        self, mut journal: S, key: String, value: C.T
+    ) raises:
+        journal.set(self.name, self.id, key, C.encode(value))
+
+    def set_step_as[C: Codec, S: Store](
+        self, mut journal: S, mut wf: Workflow, key: String, value: C.T
+    ) raises:
+        """Typed checkpointed write: applied once even if the workflow replays."""
+        self.set_step(journal, wf, key, C.encode(value))
 
     def keys[S: Store](self, journal: S) raises -> List[String]:
         return journal.keys(self.name, self.id)
