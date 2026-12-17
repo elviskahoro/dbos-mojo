@@ -1,5 +1,6 @@
 """Append-only journal: the durable store. One record per line, tab-separated."""
 from std.collections import Dict, List
+from store import Store
 
 
 def escape(s: String) -> String:
@@ -35,7 +36,7 @@ def unescape(s: String) -> String:
     return out^
 
 
-struct Journal(Movable):
+struct Journal(Movable, Store):
     """Records: S=object set, C=object clear, X=clear all, W=step output."""
 
     var path: String
@@ -124,3 +125,9 @@ struct Journal(Movable):
             except:
                 return None
         return None
+
+    def begin(mut self) raises:
+        pass
+
+    def commit(mut self) raises:
+        pass

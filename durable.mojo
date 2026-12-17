@@ -4,7 +4,7 @@ Replay model (same as DBOS): a workflow re-runs from the top after a crash; each
 step first asks the journal for a recorded output and returns it instead of
 re-running side effects.
 """
-from journal import Journal
+from store import Store
 
 
 struct Workflow(Movable):
@@ -15,13 +15,13 @@ struct Workflow(Movable):
         self.id = id
         self.next_step = 0
 
-    def begin_step(mut self, journal: Journal) -> Tuple[Int, Optional[String]]:
+    def begin_step[S: Store](mut self, journal: S) -> Tuple[Int, Optional[String]]:
         """Reserve the next step id; returns the recorded output if the step already ran."""
         var n = self.next_step
         self.next_step += 1
         return (n, journal.step_output(self.id, n))
 
-    def end_step(self, mut journal: Journal, step: Int, output: String) raises:
+    def end_step[S: Store](self, mut journal: S, step: Int, output: String) raises:
         journal.record_step(self.id, step, output)
 
 
@@ -39,36 +39,38 @@ struct DurableObject:
         self.name = name
         self.id = id
 
-    def get(self, journal: Journal, key: String, default: String = "") raises -> String:
+    def get[S: Store](self, journal: S, key: String, default: String = "") raises -> String:
         var v = journal.get(self.name, self.id, key)
         if v:
             return v.value()
         return default
 
-    def keys(self, journal: Journal) raises -> List[String]:
+    def keys[S: Store](self, journal: S) raises -> List[String]:
         return journal.keys(self.name, self.id)
 
-    def clear(self, mut journal: Journal, key: String) raises:
+    def clear[S: Store](self, mut journal: S, key: String) raises:
         journal.clear(self.name, self.id, key)
 
-    def clear_all(self, mut journal: Journal) raises:
+    def clear_all[S: Store](self, mut journal: S) raises:
         journal.clear_all(self.name, self.id)
 
-    def set(self, mut journal: Journal, key: String, value: String) raises:
+    def set[S: Store](self, mut journal: S, key: String, value: String) raises:
         journal.set(self.name, self.id, key, value)
 
-    def set_step(
-        self, mut journal: Journal, mut wf: Workflow, key: String, value: String
+    def set_step[S: Store](
+        self, mut journal: S, mut wf: Workflow, key: String, value: String
     ) raises:
         """Checkpointed write: applied once even if the workflow replays."""
         var s = wf.begin_step(journal)
         if s[1]:
             return
+        journal.begin()
         journal.set(self.name, self.id, key, value)
         wf.end_step(journal, s[0], "ok")
+        journal.commit()
 
-    def incr_step(
-        self, mut journal: Journal, mut wf: Workflow, key: String, by: Int = 1
+    def incr_step[S: Store](
+        self, mut journal: S, mut wf: Workflow, key: String, by: Int = 1
     ) raises -> Int:
         """Checkpointed counter increment; returns the value after the increment."""
         var s = wf.begin_step(journal)
@@ -76,6 +78,8 @@ struct DurableObject:
             return Int(s[1].value())
         var cur = Int(self.get(journal, key, "0"))
         var nxt = cur + by
+        journal.begin()
         journal.set(self.name, self.id, key, String(nxt))
         wf.end_step(journal, s[0], String(nxt))
+        journal.commit()
         return nxt
