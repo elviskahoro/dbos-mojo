@@ -1,6 +1,5 @@
 from std.testing import assert_equal, assert_true
 from journal import Journal
-from turso_store import TursoStore
 from durable import Workflow, DurableObject
 
 def order_workflow(path: String, crash_after: Int) raises -> Int:

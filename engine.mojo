@@ -1,0 +1,542 @@
+"""DBOS-style durable execution engine: workflows, steps, queues, recovery, messaging,
+events, durable sleep, scheduling, and workflow management, over `Db`.
+
+Model: a workflow is a registered function `def(mut Ctx, String) raises -> String`. Its
+status row and every step result are persisted. After a crash `recover` re-runs PENDING
+workflows from the top; steps with recorded results return them instead of re-executing.
+Step functions should be idempotent where they touch the outside world (at-least-once,
+as in DBOS).
+"""
+from std.collections import Dict
+from std.python import Python, PythonObject
+from cron import Cron
+from db import Db
+
+comptime PENDING = "PENDING"
+comptime ENQUEUED = "ENQUEUED"
+comptime SUCCESS = "SUCCESS"
+comptime ERROR = "ERROR"
+comptime CANCELLED = "CANCELLED"
+comptime MAX_RECOVERY = "MAX_RECOVERY_ATTEMPTS_EXCEEDED"
+
+comptime StepFn = def(String) raises thin -> String
+
+
+def now_ms() raises -> Int:
+    return Int(py=Python.import_module("time").time_ns() // 1000000)
+
+
+def _sleep_ms(ms: Int) raises:
+    if ms > 0:
+        _ = Python.import_module("time").sleep(Float64(ms) / 1000.0)
+
+
+def _is_terminal(status: String) -> Bool:
+    return status == SUCCESS or status == ERROR or status == CANCELLED or status == MAX_RECOVERY
+
+
+struct Ctx:
+    """Per-execution context handed to a workflow function."""
+
+    var db: Db
+    var wf_id: String
+    var next_step: Int
+
+    def __init__(out self, db: Db, wf_id: String):
+        self.db = db.copy()
+        self.wf_id = wf_id
+        self.next_step = 0
+
+    def _check_live(mut self) raises:
+        var rows = self.db.query(
+            "SELECT status, COALESCE(deadline,0) FROM workflow_status WHERE id=?",
+            Python.tuple(self.wf_id),
+        )
+        if Int(py=len(rows)) == 0:
+            return
+        var st = String(rows[0][0])
+        if st == CANCELLED:
+            raise Error("workflow " + self.wf_id + " was cancelled")
+        var dl = Int(py=rows[0][1])
+        if dl > 0 and now_ms() > dl:
+            _ = self.db.execute(
+                "UPDATE workflow_status SET status=?, error=? WHERE id=? AND status=?",
+                Python.tuple(CANCELLED, "deadline exceeded", self.wf_id, PENDING),
+            )
+            raise Error("workflow " + self.wf_id + " exceeded its deadline")
+
+    def _recorded(mut self, n: Int) raises -> Optional[Tuple[String, String, Bool]]:
+        """(output, error, is_error) of step n if already recorded."""
+        var rows = self.db.query(
+            "SELECT COALESCE(output,''), COALESCE(error,''),"
+            " CASE WHEN error IS NULL THEN 0 ELSE 1 END"
+            " FROM step_output WHERE wf=? AND step=?",
+            Python.tuple(self.wf_id, n),
+        )
+        if Int(py=len(rows)) == 0:
+            return None
+        return (String(rows[0][0]), String(rows[0][1]), Int(py=rows[0][2]) == 1)
+
+    def _record(
+        mut self, n: Int, name: String, output: String, error: Optional[String]
+    ) raises:
+        if error:
+            _ = self.db.execute(
+                "INSERT INTO step_output(wf,step,name,output,error) VALUES(?,?,?,NULL,?)"
+                " ON CONFLICT(wf,step) DO NOTHING",
+                Python.tuple(self.wf_id, n, name, error.value()),
+            )
+        else:
+            _ = self.db.execute(
+                "INSERT INTO step_output(wf,step,name,output) VALUES(?,?,?,?)"
+                " ON CONFLICT(wf,step) DO NOTHING",
+                Python.tuple(self.wf_id, n, name, output),
+            )
+
+    def step(
+        mut self,
+        name: String,
+        f: StepFn,
+        arg: String = "",
+        max_attempts: Int = 1,
+        backoff_ms: Int = 100,
+    ) raises -> String:
+        """Run `f(arg)` once; replays return the recorded result (or re-raise the recorded error)."""
+        var n = self.next_step
+        self.next_step += 1
+        var rec = self._recorded(n)
+        if rec:
+            var r = rec.value()
+            if r[2]:
+                raise Error(r[1])
+            return r[0]
+        self._check_live()
+        var delay = backoff_ms
+        var last = String()
+        for attempt in range(max_attempts):
+            try:
+                var out = f(arg)
+                self._record(n, name, out, None)
+                return out
+            except e:
+                last = String(e)
+                if attempt + 1 < max_attempts:
+                    _sleep_ms(delay)
+                    delay *= 2
+        self._record(n, name, "", last)
+        raise Error(last)
+
+    def sleep(mut self, ms: Int) raises:
+        """Durable sleep: the wake-up time is checkpointed, so restarts do not restart the clock."""
+        var n = self.next_step
+        self.next_step += 1
+        var wake: Int
+        var rec = self._recorded(n)
+        if rec:
+            wake = Int(rec.value()[0])
+        else:
+            wake = now_ms() + ms
+            self._record(n, "DBOS.sleep", String(wake), None)
+        _sleep_ms(wake - now_ms())
+
+    def send(mut self, dest: String, topic: String, message: String) raises:
+        """Send a message to another workflow; exactly once per (workflow, step)."""
+        var n = self.next_step
+        self.next_step += 1
+        if self._recorded(n):
+            return
+        self.db.begin()
+        try:
+            _ = self.db.execute(
+                "INSERT INTO notifications VALUES(?,?,?,?,?)",
+                Python.tuple(Python.import_module("time").time_ns(), dest, topic, message, now_ms()),
+            )
+            self._record(n, "DBOS.send", "", None)
+            self.db.commit()
+        except e:
+            self.db.rollback()
+            raise Error(String(e))
+
+    def recv(mut self, topic: String, timeout_ms: Int = 0) raises -> Optional[String]:
+        """Take this workflow's oldest message on `topic`; None on timeout. Checkpointed."""
+        var n = self.next_step
+        self.next_step += 1
+        var rec = self._recorded(n)
+        if rec:
+            var o = rec.value()[0]
+            if o.startswith("1"):
+                return String(o[byte=1:])
+            return None
+        var deadline = now_ms() + timeout_ms
+        while True:
+            self._check_live()
+            self.db.begin()
+            try:
+                var rows = self.db.query(
+                    "SELECT seq, message FROM notifications WHERE dest=? AND topic=?"
+                    " ORDER BY seq LIMIT 1",
+                    Python.tuple(self.wf_id, topic),
+                )
+                if Int(py=len(rows)) > 0:
+                    var msg = String(rows[0][1])
+                    var got = self.db.execute(
+                        "DELETE FROM notifications WHERE seq=?", Python.tuple(rows[0][0])
+                    )
+                    if got == 1:
+                        self._record(n, "DBOS.recv", "1" + msg, None)
+                        self.db.commit()
+                        return msg
+                self.db.rollback()
+            except e:
+                self.db.rollback()
+                raise Error(String(e))
+            if now_ms() >= deadline:
+                self._record(n, "DBOS.recv", "0", None)
+                return None
+            _sleep_ms(20)
+
+    def set_event(mut self, key: String, value: String) raises:
+        var n = self.next_step
+        self.next_step += 1
+        if self._recorded(n):
+            return
+        self.db.begin()
+        try:
+            _ = self.db.execute(
+                "INSERT INTO workflow_events VALUES(?,?,?) ON CONFLICT(wf,key)"
+                " DO UPDATE SET value=excluded.value",
+                Python.tuple(self.wf_id, key, value),
+            )
+            self._record(n, "DBOS.setEvent", "", None)
+            self.db.commit()
+        except e:
+            self.db.rollback()
+            raise Error(String(e))
+
+
+def get_event(db: Db, wf_id: String, key: String, timeout_ms: Int = 0) raises -> Optional[String]:
+    """Read an event another workflow published; waits up to timeout_ms."""
+    var d = db.copy()
+    var deadline = now_ms() + timeout_ms
+    while True:
+        var rows = d.query(
+            "SELECT value FROM workflow_events WHERE wf=? AND key=?", Python.tuple(wf_id, key)
+        )
+        if Int(py=len(rows)) > 0:
+            return String(rows[0][0])
+        if now_ms() >= deadline:
+            return None
+        _sleep_ms(20)
+
+
+def send(db: Db, dest: String, topic: String, message: String) raises:
+    """Send from outside a workflow (not deduplicated)."""
+    var d = db.copy()
+    _ = d.execute(
+        "INSERT INTO notifications VALUES(?,?,?,?,?)",
+        Python.tuple(Python.import_module("time").time_ns(), dest, topic, message, now_ms()),
+    )
+
+
+comptime WorkflowFn = def(mut Ctx, String) raises thin -> String
+
+
+struct Engine:
+    """Workflow registry bound to a database and an executor identity."""
+
+    var db: Db
+    var executor: String
+    var fns: Dict[String, WorkflowFn]
+
+    def __init__(out self, db: Db, executor: String = "local"):
+        self.db = db.copy()
+        self.executor = executor
+        self.fns = Dict[String, WorkflowFn]()
+
+    def register(mut self, name: String, f: WorkflowFn):
+        self.fns[name] = f
+
+    # ---- status ----
+    def status(mut self, wf_id: String) raises -> Optional[String]:
+        var rows = self.db.query(
+            "SELECT status FROM workflow_status WHERE id=?", Python.tuple(wf_id)
+        )
+        if Int(py=len(rows)) == 0:
+            return None
+        return String(rows[0][0])
+
+    def output(mut self, wf_id: String) raises -> Optional[String]:
+        var rows = self.db.query(
+            "SELECT output FROM workflow_status WHERE id=? AND status=?",
+            Python.tuple(wf_id, SUCCESS),
+        )
+        if Int(py=len(rows)) == 0:
+            return None
+        return String(rows[0][0])
+
+    def list_workflows(
+        mut self, status: String = "", queue: String = "", name: String = ""
+    ) raises -> List[String]:
+        var sql = String("SELECT id FROM workflow_status WHERE 1=1")
+        var args = Python.list()
+        if status != "":
+            sql += " AND status=?"
+            args.append(PythonObject(status))
+        if queue != "":
+            sql += " AND queue=?"
+            args.append(PythonObject(queue))
+        if name != "":
+            sql += " AND name=?"
+            args.append(PythonObject(name))
+        sql += " ORDER BY created_at, id"
+        var rows = self.db.query(sql, Python.import_module("builtins").tuple(args))
+        var out = List[String]()
+        for r in rows:
+            out.append(String(r[0]))
+        return out^
+
+    # ---- starting ----
+    def _insert(
+        mut self,
+        wf_id: String,
+        name: String,
+        input: String,
+        status: String,
+        queue: String = "",
+        priority: Int = 0,
+        dedup_id: String = "",
+        timeout_ms: Int = 0,
+    ) raises -> Bool:
+        """Create the status row; False if the id already exists (idempotent start)."""
+        var now = now_ms()
+        var deadline = (now + timeout_ms) if timeout_ms > 0 else 0
+        var n = self.db.execute(
+            "INSERT INTO workflow_status(id,name,status,input,queue,priority,dedup_id,"
+            "created_at,updated_at,deadline,executor_id,started_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
+            Python.tuple(
+                wf_id, name, status, input, queue, priority, dedup_id, now, now, deadline,
+                self.executor, now if status == PENDING else 0,
+            ),
+        )
+        return n == 1
+
+    def _execute(mut self, wf_id: String) raises -> String:
+        """Run (or replay) workflow `wf_id` to completion and persist the outcome."""
+        var rows = self.db.query(
+            "SELECT name, COALESCE(input,'') FROM workflow_status WHERE id=?", Python.tuple(wf_id)
+        )
+        var name = String(rows[0][0])
+        var input = String(rows[0][1])
+        if name not in self.fns:
+            raise Error("workflow '" + name + "' is not registered")
+        var f = self.fns[name]
+        var ctx = Ctx(self.db, wf_id)
+        try:
+            var out = f(ctx, input)
+            _ = self.db.execute(
+                "UPDATE workflow_status SET status=?, output=?, updated_at=? WHERE id=? AND status=?",
+                Python.tuple(SUCCESS, out, now_ms(), wf_id, PENDING),
+            )
+            return out
+        except e:
+            var msg = String(e)
+            _ = self.db.execute(
+                "UPDATE workflow_status SET status=?, error=?, updated_at=? WHERE id=? AND status=?",
+                Python.tuple(ERROR, msg, now_ms(), wf_id, PENDING),
+            )
+            raise Error(msg)
+
+    def _finish(mut self, wf_id: String) raises -> String:
+        """Return the result of an already-started workflow, running it if still PENDING."""
+        var rows = self.db.query(
+            "SELECT status, COALESCE(output,''), COALESCE(error,'') FROM workflow_status WHERE id=?",
+            Python.tuple(wf_id),
+        )
+        var st = String(rows[0][0])
+        if st == SUCCESS:
+            return String(rows[0][1])
+        if st == ERROR or st == CANCELLED or st == MAX_RECOVERY:
+            raise Error(st + ": " + String(rows[0][2]))
+        if st == ENQUEUED:
+            raise Error("workflow " + wf_id + " is enqueued; use dispatch()")
+        return self._execute(wf_id)
+
+    def start(
+        mut self, name: String, wf_id: String, input: String = "", timeout_ms: Int = 0
+    ) raises -> String:
+        """Run a workflow synchronously. Starting an existing id returns its recorded result."""
+        _ = self._insert(wf_id, name, input, PENDING, timeout_ms=timeout_ms)
+        return self._finish(wf_id)
+
+    # ---- queues ----
+    def enqueue(
+        mut self,
+        queue: String,
+        name: String,
+        wf_id: String,
+        input: String = "",
+        priority: Int = 0,
+        dedup_id: String = "",
+    ) raises:
+        """Add a workflow to `queue`. A dedup_id may be held by only one active workflow per queue."""
+        if dedup_id != "":
+            var rows = self.db.query(
+                "SELECT id FROM workflow_status WHERE queue=? AND dedup_id=?"
+                " AND status IN ('ENQUEUED','PENDING')",
+                Python.tuple(queue, dedup_id),
+            )
+            if Int(py=len(rows)) > 0:
+                raise Error("deduplication id '" + dedup_id + "' is already active in queue " + queue)
+        _ = self._insert(wf_id, name, input, ENQUEUED, queue, priority, dedup_id)
+
+    def dispatch(
+        mut self,
+        queue: String,
+        worker_concurrency: Int = 0,
+        global_concurrency: Int = 0,
+        rate_limit: Int = 0,
+        rate_period_ms: Int = 60000,
+    ) raises -> Int:
+        """Claim and run eligible enqueued workflows (lowest priority number, then oldest first).
+
+        Limits (0 = unlimited): worker_concurrency counts this executor's PENDING workflows,
+        global_concurrency all PENDING in the queue, rate_limit starts per rate_period_ms.
+        Claims use a conditional UPDATE, so concurrent dispatchers never double-run an id.
+        Returns the number of workflows run (failed ones count; their error is stored).
+        """
+        var cap = 1000000
+        var pending_all = Int(py=self.db.query(
+            "SELECT COUNT(*) FROM workflow_status WHERE queue=? AND status=?",
+            Python.tuple(queue, PENDING))[0][0])
+        var pending_me = Int(py=self.db.query(
+            "SELECT COUNT(*) FROM workflow_status WHERE queue=? AND status=? AND executor_id=?",
+            Python.tuple(queue, PENDING, self.executor))[0][0])
+        if worker_concurrency > 0:
+            cap = min(cap, worker_concurrency - pending_me)
+        if global_concurrency > 0:
+            cap = min(cap, global_concurrency - pending_all)
+        if rate_limit > 0:
+            var started = Int(py=self.db.query(
+                "SELECT COUNT(*) FROM workflow_status WHERE queue=? AND started_at>?",
+                Python.tuple(queue, now_ms() - rate_period_ms))[0][0])
+            cap = min(cap, rate_limit - started)
+        if cap <= 0:
+            return 0
+        var rows = self.db.query(
+            "SELECT id FROM workflow_status WHERE queue=? AND status=?"
+            " ORDER BY priority, created_at, id LIMIT ?",
+            Python.tuple(queue, ENQUEUED, cap),
+        )
+        var claimed = List[String]()
+        for r in rows:
+            var id = String(r[0])
+            var n = self.db.execute(
+                "UPDATE workflow_status SET status=?, executor_id=?, started_at=?"
+                " WHERE id=? AND status=?",
+                Python.tuple(PENDING, self.executor, now_ms(), id, ENQUEUED),
+            )
+            if n == 1:
+                claimed.append(id)
+        for id in claimed:
+            try:
+                _ = self._execute(id)
+            except:
+                pass  # outcome (ERROR) is persisted by _execute
+        return len(claimed)
+
+    # ---- recovery & management ----
+    def recover(mut self, max_attempts: Int = 100) raises -> Int:
+        """Resume this executor's PENDING workflows after a crash. Queued ones return to their
+        queue; others re-run now. Returns how many were recovered."""
+        var rows = self.db.query(
+            "SELECT id, COALESCE(queue,''), recovery_attempts FROM workflow_status"
+            " WHERE status=? AND executor_id=? ORDER BY created_at, id",
+            Python.tuple(PENDING, self.executor),
+        )
+        var todo = List[String]()
+        var queued = List[Bool]()
+        for r in rows:
+            var attempts = Int(py=r[2]) + 1
+            var id = String(r[0])
+            if attempts > max_attempts:
+                _ = self.db.execute(
+                    "UPDATE workflow_status SET status=? WHERE id=?", Python.tuple(MAX_RECOVERY, id)
+                )
+                continue
+            _ = self.db.execute(
+                "UPDATE workflow_status SET recovery_attempts=? WHERE id=?",
+                Python.tuple(attempts, id),
+            )
+            todo.append(id)
+            queued.append(String(r[1]) != "")
+        for i in range(len(todo)):
+            if queued[i]:
+                _ = self.db.execute(
+                    "UPDATE workflow_status SET status=? WHERE id=?", Python.tuple(ENQUEUED, todo[i])
+                )
+            else:
+                try:
+                    _ = self._execute(todo[i])
+                except:
+                    pass
+        return len(todo)
+
+    def cancel(mut self, wf_id: String) raises -> Bool:
+        """Cancel a workflow that has not finished; it stops at its next step."""
+        var n = self.db.execute(
+            "UPDATE workflow_status SET status=?, updated_at=? WHERE id=? AND status IN (?,?)",
+            Python.tuple(CANCELLED, now_ms(), wf_id, PENDING, ENQUEUED),
+        )
+        return n == 1
+
+    def resume(mut self, wf_id: String) raises -> String:
+        """Restart a cancelled / recovery-exceeded workflow from its last completed step."""
+        var n = self.db.execute(
+            "UPDATE workflow_status SET status=?, error=NULL, recovery_attempts=0, deadline=0,"
+            " executor_id=? WHERE id=? AND status IN (?,?)",
+            Python.tuple(PENDING, self.executor, wf_id, CANCELLED, MAX_RECOVERY),
+        )
+        if n != 1:
+            raise Error("workflow " + wf_id + " is not resumable")
+        return self._execute(wf_id)
+
+    def fork(mut self, wf_id: String, new_id: String, start_step: Int) raises -> String:
+        """Run a copy of `wf_id` under `new_id` that reuses steps before `start_step`."""
+        var rows = self.db.query(
+            "SELECT name, COALESCE(input,'') FROM workflow_status WHERE id=?", Python.tuple(wf_id)
+        )
+        if Int(py=len(rows)) == 0:
+            raise Error("unknown workflow " + wf_id)
+        self.db.begin()
+        try:
+            _ = self._insert(new_id, String(rows[0][0]), String(rows[0][1]), PENDING)
+            _ = self.db.execute(
+                "INSERT INTO step_output(wf,step,name,output,error)"
+                " SELECT ?,step,name,output,error FROM step_output WHERE wf=? AND step<?",
+                Python.tuple(new_id, wf_id, start_step),
+            )
+            self.db.commit()
+        except e:
+            self.db.rollback()
+            raise Error(String(e))
+        return self._execute(new_id)
+
+    # ---- scheduling ----
+    def run_schedule(
+        mut self, sched: String, name: String, cron: String, after_s: Int, upto_s: Int
+    ) raises -> Int:
+        """Start `name` once for each cron tick in (after_s, upto_s]. The workflow id is derived
+        from the tick, so re-running the same window (or two schedulers) fires each tick once.
+        Returns the number of ticks newly executed."""
+        var ticks = Cron(cron).ticks_between(after_s, upto_s)
+        var fired = 0
+        for t in ticks:
+            var id = "sched-" + sched + "-" + String(t)
+            if self._insert(id, name, String(t), PENDING):
+                fired += 1
+                try:
+                    _ = self._finish(id)
+                except:
+                    pass
+        return fired
