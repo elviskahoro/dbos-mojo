@@ -1,16 +1,17 @@
 """Minimal HTTP admin server over POSIX sockets (FFI), no Python. Single-threaded, HTTP/1.0, JSON.
 
     GET  /dbos-healthz
-    GET  /workflows[?status=&queue=&name=&limit=]
+    GET  /workflows[?status=&queue=&name=&executor=&app_version=&parent_id=&start_ms=&end_ms=&limit=&offset=]
     GET  /workflows/<id>
     GET  /workflows/<id>/steps
+    GET  /workflows/<id>/events
     POST /workflows/<id>/cancel
     POST /workflows/<id>/resume[?executor=]
 
 `serve(db, port)` blocks; `max_requests > 0` stops after that many (used by tests). Binds 127.0.0.1.
 """
 from std.ffi import external_call
-from admin import workflows_json, workflow_json, steps_json, cancel_workflow, requeue_workflow
+from admin import events_json, workflows_json, workflow_json, steps_json, cancel_workflow, requeue_workflow
 from db import Db
 from json import quote
 
@@ -49,6 +50,12 @@ def respond(mut db: Db, method: String, target: String) raises -> Tuple[Int, Str
                 _query_param(query, "queue", ""),
                 _query_param(query, "name", ""),
                 Int(_query_param(query, "limit", "100")),
+                _query_param(query, "executor", ""),
+                _query_param(query, "app_version", ""),
+                _query_param(query, "parent_id", ""),
+                Int(_query_param(query, "start_ms", "0")),
+                Int(_query_param(query, "end_ms", "0")),
+                Int(_query_param(query, "offset", "0")),
             ),
         )
     if path.startswith("/workflows/"):
@@ -63,6 +70,8 @@ def respond(mut db: Db, method: String, target: String) raises -> Tuple[Int, Str
             return (404, '{"error":"unknown workflow"}')
         if len(parts) == 2 and parts[1] == "steps" and method == "GET":
             return (200, steps_json(db, id))
+        if len(parts) == 2 and parts[1] == "events" and method == "GET":
+            return (200, events_json(db, id))
         if len(parts) == 2 and parts[1] == "cancel" and method == "POST":
             var ok = cancel_workflow(db, id)
             return (200 if ok else 409, '{"ok":' + ("true" if ok else "false") + "}")

@@ -4,7 +4,8 @@
 
 URL comes from --db or $DBOS_DATABASE_URL (sqlite:<path> or postgresql://...).
 
-    list [--status S] [--queue Q] [--name N] [--limit N]   workflows as JSON
+    list [--status S] [--queue Q] [--name N] [--executor E] [--app-version V] [--parent ID]
+         [--start-ms T] [--end-ms T] [--limit N] [--offset N]   workflows as JSON
     get <id>                                               one workflow with input/output/error
     steps <id>                                             recorded steps
     cancel <id>                                            cancel (and its children)
@@ -57,7 +58,12 @@ def main() raises:
     var cmd = rest[0]
 
     if cmd == "list":
-        print(workflows_json(db, opt(rest, "--status", ""), opt(rest, "--queue", ""), opt(rest, "--name", ""), Int(opt(rest, "--limit", "100"))))
+        print(workflows_json(
+            db, opt(rest, "--status", ""), opt(rest, "--queue", ""), opt(rest, "--name", ""),
+            Int(opt(rest, "--limit", "100")), opt(rest, "--executor", ""), opt(rest, "--app-version", ""),
+            opt(rest, "--parent", ""), Int(opt(rest, "--start-ms", "0")), Int(opt(rest, "--end-ms", "0")),
+            Int(opt(rest, "--offset", "0")),
+        ))
     elif cmd == "get" and len(rest) > 1:
         var j = workflow_json(db, rest[1])
         if not j:

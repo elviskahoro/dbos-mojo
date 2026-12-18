@@ -39,9 +39,20 @@ def _row_json(r: List[Value], detail: Bool, db: Db) raises -> String:
 
 
 def workflows_json(
-    db: Db, status: String = "", queue: String = "", name: String = "", limit: Int = 100
+    db: Db,
+    status: String = "",
+    queue: String = "",
+    name: String = "",
+    limit: Int = 100,
+    executor: String = "",
+    app_version: String = "",
+    parent_id: String = "",
+    start_ms: Int = 0,
+    end_ms: Int = 0,
+    offset: Int = 0,
 ) raises -> String:
-    """JSON array of workflow summaries, newest first."""
+    """JSON array of workflow summaries, newest first. Filters are ANDed; `start_ms`/`end_ms` bound
+    created_at (epoch ms); `limit`/`offset` page through the result."""
     var sql = "SELECT " + _COLS + " FROM workflow_status WHERE 1=1"
     var args = List[Value]()
     if status != "":
@@ -53,8 +64,24 @@ def workflows_json(
     if name != "":
         sql += " AND name=?"
         args.append(Value(name))
-    sql += " ORDER BY created_at DESC, id LIMIT ?"
+    if executor != "":
+        sql += " AND executor_id=?"
+        args.append(Value(executor))
+    if app_version != "":
+        sql += " AND app_version=?"
+        args.append(Value(app_version))
+    if parent_id != "":
+        sql += " AND parent_id=?"
+        args.append(Value(parent_id))
+    if start_ms > 0:
+        sql += " AND created_at>=?"
+        args.append(Value(start_ms))
+    if end_ms > 0:
+        sql += " AND created_at<=?"
+        args.append(Value(end_ms))
+    sql += " ORDER BY created_at DESC, id LIMIT ? OFFSET ?"
     args.append(Value(limit))
+    args.append(Value(offset))
     var rows = db.query(sql, args)
     var out = String("[")
     for i in range(len(rows)):
@@ -168,3 +195,14 @@ def garbage_collect(mut db: Db, older_than_ms: Int = 0, keep_latest: Int = 0) ra
         for r in rows:
             ids.append(r[0].text())
     return delete_workflows(db, ids)
+
+
+def events_json(db: Db, wf_id: String) raises -> String:
+    """All events a workflow has published, as a JSON object."""
+    var rows = db.query("SELECT key, value FROM workflow_events WHERE wf=? ORDER BY key", P(wf_id))
+    var out = String("{")
+    for i in range(len(rows)):
+        if i > 0:
+            out += ","
+        out += quote(rows[i][0].text()) + ":" + quote(rows[i][1].text())
+    return out + "}"
