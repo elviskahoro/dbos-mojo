@@ -10,7 +10,7 @@ Native Mojo port of DBOS durable execution (reference: `vendor/dbos-transact-py/
 | `cron.mojo` | 5-field cron (`*`, `*/n`, ranges, lists), UTC, POSIX day-of-month/day-of-week rule |
 | `json.mojo` | JSON for flat string lists/objects |
 | `durable.mojo`, `store.mojo` | `DurableObject` (get/set/`get_many`/`set_many` (one transaction)/keys/clear/`clear_all`, checkpointed `set_step`/`incr_step`) over a `Store` trait |
-| `codec.mojo` | Typed values: `Codec` trait with `StringC`, `IntC`, `FloatC`, `BoolC`; write your own for structs. `get_as[C]` / `set_as[C]` / `set_step_as[C]` on `DurableObject`; decoding raises on a mistyped value |
+| `codec.mojo` | Typed values: `Codec` trait with `StringC`, `IntC`, `FloatC`, `BoolC`; write your own for structs. `get_as[C]` / `set_as[C]` / `set_step_as[C]` on `DurableObject`; `Key[C]("name")` binds a key to its codec so `read`/`write`/`write_step` take the type from the key; decoding raises on a mistyped value |
 | `journal.mojo` | dependency-free append-only file `Store` (no atomic multi-record transactions) |
 
 ```mojo

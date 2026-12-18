@@ -74,3 +74,13 @@ struct BoolC(Codec):
         if s == "false":
             return False
         raise Error("not a bool: '" + s + "'")
+
+
+struct Key[C: Codec](Copyable):
+    """A key bound to its codec: `comptime Count = Key[IntC]("count")`-style declarations make every
+    read and write of that key use the same type, checked at compile time."""
+
+    var name: String
+
+    def __init__(out self, name: String):
+        self.name = name

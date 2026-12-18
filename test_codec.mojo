@@ -1,6 +1,6 @@
 from std.testing import assert_equal, assert_true, assert_raises
 from std.os import getenv
-from codec import Codec, IntC, FloatC, BoolC, StringC
+from codec import Codec, IntC, FloatC, BoolC, StringC, Key
 from db import Db
 from value import P
 from journal import Journal
@@ -72,7 +72,23 @@ def test_typed_step_replay() raises:
     o.set_step_as[IntC](db, wf, "count", 5)
     assert_equal(o.get_as[IntC](db, "count").value(), 99)
 
+def test_keys() raises:
+    var db = Db(url())
+    var o = DurableObject("Keyed", "1")
+    var count = Key[IntC]("count")
+    var name = Key[StringC]("name")
+    o.write(db, count, 41)
+    o.write(db, name, "x")
+    assert_equal(o.read(db, count).value(), 41)
+    assert_equal(o.read(db, name).value(), "x")
+    var wf = Workflow("keyed-wf")
+    o.write_step(db, wf, count, 42)
+    assert_equal(o.read(db, count).value(), 42)
+    with assert_raises():
+        _ = o.read(db, Key[IntC]("name"))  # a mistyped key still fails to decode
+
 def main() raises:
+    test_keys()
     test_typed()
     test_typed_step_replay()
     print("ok")

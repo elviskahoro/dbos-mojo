@@ -6,7 +6,7 @@ re-running side effects.
 """
 from std.collections import Dict
 from store import Store
-from codec import Codec
+from codec import Codec, Key
 
 
 struct Workflow(Movable):
@@ -90,6 +90,19 @@ struct DurableObject:
     ) raises:
         """Typed checkpointed write: applied once even if the workflow replays."""
         self.set_step(journal, wf, key, C.encode(value))
+
+    def read[C: Codec, S: Store](self, journal: S, key: Key[C]) raises -> Optional[C.T]:
+        """Typed read through a `Key`: the type comes from the key, not the call site."""
+        return self.get_as[C](journal, key.name)
+
+    def write[C: Codec, S: Store](self, mut journal: S, key: Key[C], value: C.T) raises:
+        self.set_as[C](journal, key.name, value)
+
+    def write_step[C: Codec, S: Store](
+        self, mut journal: S, mut wf: Workflow, key: Key[C], value: C.T
+    ) raises:
+        """Typed checkpointed write through a `Key`."""
+        self.set_step_as[C](journal, wf, key.name, value)
 
     def keys[S: Store](self, journal: S) raises -> List[String]:
         return journal.keys(self.name, self.id)
