@@ -4,7 +4,7 @@ Native Mojo port of DBOS durable execution (reference: `vendor/dbos-transact-py/
 
 | Module | What it is |
 | --- | --- |
-| `engine.mojo` | `Engine` + `Ctx`: workflows, steps (retries, recorded errors), durable sleep, send/recv, events, queues (priority, dedup, worker/global concurrency, rate limit), recovery, cancel/resume/fork, deadlines, cron scheduling |
+| `engine.mojo` | `Engine` + `Ctx`: workflows, steps (retries, recorded errors; `step_as[In, Out]` for codec-typed arguments and results), durable sleep, send/recv, events, queues (priority, dedup, worker/global concurrency, rate limit), recovery, cancel/resume/fork, deadlines, cron scheduling |
 | `db.mojo` | `Db`: native SQL backend over FFI, no Python: SQLite via `libsqlite3` (`sqlite:<path>`) or Postgres via `libpq` (`postgresql://...`) |
 | `value.mojo` | `Value` (NULL/int/text), `P(...)` parameter lists, native clock (`now_ms`, `sleep_ms`) |
 | `cron.mojo` | 5-field cron (`*`, `*/n`, ranges, lists), UTC, POSIX day-of-month/day-of-week rule |

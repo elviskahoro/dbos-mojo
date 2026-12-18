@@ -15,7 +15,7 @@ Decoding raises on malformed data, so a corrupt or mistyped value is an error, n
 
 
 trait Codec:
-    comptime T: Copyable
+    comptime T: Copyable & Deinitable
 
     @staticmethod
     def encode(v: Self.T) -> String: ...

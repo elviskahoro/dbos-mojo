@@ -9,6 +9,7 @@ as in DBOS).
 """
 from std.collections import Dict
 from cron import Cron
+from codec import Codec
 from db import Db
 from value import Value, P, now_ns, now_ms, sleep_ms
 
@@ -109,6 +110,42 @@ struct Ctx:
                 var out = f(arg)
                 self._record(n, name, out, None)
                 return out
+            except e:
+                last = String(e)
+                if attempt + 1 < max_attempts:
+                    sleep_ms(delay)
+                    delay *= 2
+        self._record(n, name, "", last)
+        raise Error(last)
+
+    def step_as[
+        In: Codec, Out: Codec
+    ](
+        mut self,
+        name: String,
+        f: def(In.T) raises thin -> Out.T,
+        arg: In.T,
+        max_attempts: Int = 1,
+        backoff_ms: Int = 100,
+    ) raises -> Out.T:
+        """Typed step: the argument and result go through `In`/`Out` codecs, so the compiler checks
+        that `f` takes `In.T` and returns `Out.T`. Replays decode the recorded result."""
+        var n = self.next_step
+        self.next_step += 1
+        var rec = self._recorded(n)
+        if rec:
+            var r = rec.value()
+            if r[2]:
+                raise Error(r[1])
+            return Out.decode(r[0])
+        self._check_live()
+        var delay = backoff_ms
+        var last = String()
+        for attempt in range(max_attempts):
+            try:
+                var enc = Out.encode(f(arg.copy()))
+                self._record(n, name, enc, None)
+                return Out.decode(enc)
             except e:
                 last = String(e)
                 if attempt + 1 < max_attempts:

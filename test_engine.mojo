@@ -2,6 +2,7 @@ from std.testing import assert_equal, assert_true, assert_false, assert_raises
 from std.os import getenv
 from db import Db
 from value import P
+from codec import IntC, StringC
 from engine import Engine, Ctx, send, get_event, now_ms
 
 def url() raises -> String:
@@ -71,6 +72,16 @@ def echo(mut ctx: Ctx, input: String) raises -> String:
     _ = ctx.step("a", bump, "q")
     return input
 
+def triple(n: Int) raises -> Int:
+    _ = bump("typed")
+    return n * 3
+
+def typed_wf(mut ctx: Ctx, input: String) raises -> String:
+    var v = ctx.step_as[IntC, IntC]("triple", triple, 14)
+    if input == "crash":
+        raise Error("process died")
+    return String(v + 1)
+
 def mk(d: Db) -> Engine:
     var e = Engine(d)
     e.register("two", two_steps)
@@ -82,6 +93,7 @@ def mk(d: Db) -> Engine:
     e.register("echo", echo)
     e.register("waiter2", waiter2)
     e.register("sts", sleep_then_step)
+    e.register("typed", typed_wf)
     return e^
 
 def test_idempotent_start() raises:
@@ -103,6 +115,16 @@ def test_crash_and_recover() raises:
     assert_equal(e.status("c1").value(), "SUCCESS")
     assert_equal(runs(d, "a"), 1)  # step a not re-run
     assert_equal(runs(d, "b"), 1)
+
+def test_typed_step() raises:
+    var d = fresh()
+    var e = mk(d)
+    with assert_raises():
+        _ = e.start("typed", "t1", "crash")
+    _ = d.execute("UPDATE workflow_status SET status='PENDING', input='ok' WHERE id='t1'", P())
+    assert_equal(e.recover(), 1)
+    assert_equal(e.output("t1").value(), "43")
+    assert_equal(runs(d, "typed"), 1)  # typed step replayed from its recorded result
 
 def test_step_errors_retry_and_replay() raises:
     var d = fresh()
@@ -190,6 +212,7 @@ def test_deadline() raises:
 def main() raises:
     test_idempotent_start()
     test_crash_and_recover()
+    test_typed_step()
     test_step_errors_retry_and_replay()
     test_queue_priority_concurrency_dedup()
     test_rate_limit()
