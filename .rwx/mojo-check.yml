@@ -28,6 +28,7 @@ tasks:
       repository: https://github.com/elviskahoro/dbos-mojo.git
       ref: ${{ init.commit-sha }}
       fetch-full-depth: true
+      preserve-git-dir: true
   - key: mojo-otel
     use: code
     run: git clone --depth 1 https://github.com/elviskahoro/mojo-otel.git vendor/mojo-otel
