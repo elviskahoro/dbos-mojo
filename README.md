@@ -43,5 +43,5 @@ The Postgres database must be `UTF8` (`createdb -E UTF8 -T template0`); with `SQ
 
 - Workflows run synchronously in the calling process (no thread pool, no async); `dispatch` runs claimed workflows one after another. Claims are race-safe (conditional `UPDATE`), so several processes can dispatch one queue.
 - At-least-once steps, as in DBOS: a crash between a step's side effect and its checkpoint re-runs the step.
-- Values are typed through `Codec`s (string, int, float, bool built in; structs via a user codec). Encoding is plain text, not DBOS's pickle/portable-JSON formats, so the data is not readable by Python DBOS. JSON helpers cover flat string lists/objects only.
+- Values are typed through `Codec`s (string, int, float, bool built in; structs via a user codec). Encoding is plain text by design: this port is not meant to share a database with Python DBOS. JSON helpers cover flat string lists/objects only.
 - Not ported: child workflow API, streams, patching/versioning, debouncer, external storage, Kafka, roles, admin server, CLI, schema migrations, executor-version routing, workflow deadlines on running steps (checked at step boundaries only).
