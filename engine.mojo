@@ -849,6 +849,7 @@ struct Engine:
         rate_limit: Int = 0,
         rate_period_ms: Int = 60000,
         partition_key: String = "",
+        max_tasks: Int = 100,
     ) raises -> Int:
         """Claim and run eligible enqueued workflows (lowest priority number, then oldest first).
 
@@ -856,14 +857,16 @@ struct Engine:
         global_concurrency all PENDING in the queue, rate_limit starts per rate_period_ms. With a
         `partition_key` only that partition is considered and the limits apply within it. Delayed
         workflows are skipped until due. Claims use a conditional UPDATE, so concurrent dispatchers
-        never double-run an id. Returns the number of workflows run (failed ones count).
+        never double-run an id. At most `max_tasks` (0 = no cap) are claimed per call, so several
+        dispatchers share a backlog instead of the fastest one taking it all. Returns the number of
+        workflows run (failed ones count).
         """
         var pk = String()
         var pka = List[Value]()
         if partition_key != "":
             pk = " AND COALESCE(queue_partition_key,'')=?"
             pka.append(Value(partition_key))
-        var cap = 1000000
+        var cap = max_tasks if max_tasks > 0 else 1000000
         var pending_all = self.db.query(
             "SELECT COUNT(*) FROM workflow_status WHERE queue=? AND status=?" + pk,
             P(queue, PENDING) + pka.copy())[0][0].int()

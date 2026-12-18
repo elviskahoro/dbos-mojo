@@ -43,6 +43,10 @@ MOJO=.venv/bin/mojo ./run-tests.sh
 
 Postgres (database must be `UTF8`): `DBOS_TEST_URL=postgresql://user@host:5433/db ./run-tests.sh test_engine.mojo test_store.mojo test_codec.mojo`.
 
+### End-to-end checks
+
+`e2e/e2e.sh` uses real processes: it `kill -9`s a worker mid-workflow and recovers it (every step runs exactly once), runs four processes dispatching one queue (no double claims), and sends traces over OTLP/HTTP to a real receiver and checks the trace tree. `MOJO=.venv/bin/mojo ./e2e/e2e.sh`, or `E2E_DB=postgresql://... ./e2e/e2e.sh` for Postgres. `dispatch` claims at most `max_tasks` (default 100) per call so concurrent dispatchers share a backlog.
+
 ## Differences from DBOS / not ported
 
 - Workflows run synchronously in the calling process (no thread pool, no async); `dispatch` runs claimed workflows one after another. Claims are race-safe (conditional `UPDATE`), so several processes can dispatch one queue.
