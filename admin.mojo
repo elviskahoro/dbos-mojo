@@ -115,3 +115,56 @@ def requeue_workflow(mut db: Db, wf_id: String, executor: String = "local") rais
         P("ENQUEUED" if queued else "PENDING", executor, wf_id),
     )
     return n == 1
+
+
+def delete_workflows(mut db: Db, ids: List[String], delete_children: Bool = False) raises -> Int:
+    """Delete finished workflows with their steps, events, streams and messages. Active (PENDING/ENQUEUED)
+    ones are left alone. Returns how many were deleted."""
+    var all = List[String]()
+    for id in ids:
+        all.append(id)
+        if delete_children:
+            var kids = db.query("SELECT id FROM workflow_status WHERE parent_id=?", P(id))
+            for k in kids:
+                all.append(k[0].text())
+    var n = 0
+    db.begin()
+    try:
+        for id in all:
+            var done = db.query(
+                "SELECT 1 FROM workflow_status WHERE id=? AND status NOT IN ('PENDING','ENQUEUED')", P(id)
+            )
+            if len(done) == 0:
+                continue
+            _ = db.execute("DELETE FROM step_output WHERE wf=?", P(id))
+            _ = db.execute("DELETE FROM workflow_events WHERE wf=?", P(id))
+            _ = db.execute("DELETE FROM workflow_streams WHERE wf=?", P(id))
+            _ = db.execute("DELETE FROM notifications WHERE dest=?", P(id))
+            n += db.execute("DELETE FROM workflow_status WHERE id=?", P(id))
+        db.commit()
+    except e:
+        db.rollback()
+        raise Error(String(e))
+    return n
+
+
+def garbage_collect(mut db: Db, older_than_ms: Int = 0, keep_latest: Int = 0) raises -> Int:
+    """Retention: delete finished workflows last updated before `older_than_ms` (epoch ms) and/or beyond
+    the newest `keep_latest`. Active workflows are never deleted."""
+    var ids = List[String]()
+    if older_than_ms > 0:
+        var rows = db.query(
+            "SELECT id FROM workflow_status WHERE status NOT IN ('PENDING','ENQUEUED') AND updated_at<?",
+            P(older_than_ms),
+        )
+        for r in rows:
+            ids.append(r[0].text())
+    if keep_latest > 0:
+        var rows = db.query(
+            "SELECT id FROM workflow_status WHERE status NOT IN ('PENDING','ENQUEUED')"
+            " ORDER BY created_at DESC, id LIMIT 1000000 OFFSET ?",
+            P(keep_latest),
+        )
+        for r in rows:
+            ids.append(r[0].text())
+    return delete_workflows(db, ids)

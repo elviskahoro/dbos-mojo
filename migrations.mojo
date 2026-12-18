@@ -63,4 +63,10 @@ def migrations() -> List[List[String]]:
     v5.append("ALTER TABLE workflow_status ADD COLUMN assumed_role TEXT")
     v5.append("ALTER TABLE workflow_status ADD COLUMN auth_roles TEXT")
     m.append(v5^)
+
+    # 6: queue partitions and delayed enqueue
+    var v6 = List[String]()
+    v6.append("ALTER TABLE workflow_status ADD COLUMN queue_partition_key TEXT")
+    v6.append("ALTER TABLE workflow_status ADD COLUMN delay_until BIGINT")
+    m.append(v6^)
     return m^

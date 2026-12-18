@@ -47,6 +47,7 @@ Postgres (database must be `UTF8`): `DBOS_TEST_URL=postgresql://user@host:5433/d
 - At-least-once steps, as in DBOS: a crash between a step's side effect and its checkpoint re-runs the step.
 - Values are typed through `Codec`s (string, int, float, bool built in; structs via a user codec). Encoding is plain text by design: this port is not meant to share a database with Python DBOS. JSON helpers cover flat string lists/objects only.
 - Also in the engine: child workflows (`start_child`, `enqueue_child`, `get_result`; ids derive from the parent step, cancel propagates), streams (`write_stream`/`close_stream`, `read_stream`), patching (`patch`/`deprecate_patch`), app-version routing for queues and recovery (`Engine(db, executor, app_version)`), a debouncer (`debounce`/`run_debounced`), roles (`register(..., required_roles)`, `start(..., user, roles)`, identity inherited by children), and deadline checks right after each running step.
+- Queues also support partition keys (`enqueue(partition_key=)`, `dispatch_partitions` with per-partition limits) and delayed enqueue (`delay_ms`). Retention: `delete_workflows`, `garbage_collect` (also `delete` and `gc` in the CLI).
 - Not ported:
   - **Kafka consumers/producers.** They need `librdkafka` and a broker; nothing here could test a binding, so none is shipped.
   - **Interrupting a running step.** Steps run synchronously, so a deadline or cancel takes effect when the step returns, not mid-step.

@@ -11,4 +11,6 @@ out=$(run resume dl2);     [ "$out" = resumable ] || { echo "resume failed: $out
 out=$(run get dl2);        echo "$out" | grep -q '"status":"PENDING"' || { echo "resume state: $out"; exit 1; }
 out=$(run cancel dl2);     [ "$out" = cancelled ] || { echo "cancel failed: $out"; exit 1; }
 out=$(run steps dl2);      echo "$out" | grep -q 'function_name' || { echo "steps failed: $out"; exit 1; }
+out=$(run delete dl2);      [ "$out" = 1 ] || { echo "delete failed: $out"; exit 1; }
+out=$(run gc --keep 100000); [ "$out" = 0 ] || { echo "gc failed: $out"; exit 1; }
 echo ok

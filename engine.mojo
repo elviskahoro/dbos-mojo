@@ -708,8 +708,12 @@ struct Engine:
         dedup_id: String = "",
         user: String = "",
         roles: List[String] = List[String](),
+        partition_key: String = "",
+        delay_ms: Int = 0,
     ) raises:
-        """Add a workflow to `queue`. A dedup_id may be held by only one active workflow per queue."""
+        """Add a workflow to `queue`. A dedup_id may be held by only one active workflow per queue.
+        `partition_key` places it in a per-key sub-queue (see `dispatch_partitions`); `delay_ms` keeps it
+        from being claimed until that long from now."""
         if dedup_id != "":
             var rows = self.db.query(
                 "SELECT id FROM workflow_status WHERE queue=? AND dedup_id=?"
@@ -719,8 +723,14 @@ struct Engine:
             if len(rows) > 0:
                 raise Error("deduplication id '" + dedup_id + "' is already active in queue " + queue)
         var role = self._authorize(name, roles)
-        if self._insert(wf_id, name, input, ENQUEUED, queue, priority, dedup_id) and (user != "" or len(roles) > 0):
-            self._identify(wf_id, user, role, roles)
+        if self._insert(wf_id, name, input, ENQUEUED, queue, priority, dedup_id):
+            if user != "" or len(roles) > 0:
+                self._identify(wf_id, user, role, roles)
+            if partition_key != "" or delay_ms > 0:
+                _ = self.db.execute(
+                    "UPDATE workflow_status SET queue_partition_key=?, delay_until=? WHERE id=?",
+                    P(partition_key, now_ms() + delay_ms if delay_ms > 0 else 0, wf_id),
+                )
 
     def dispatch(
         mut self,
@@ -729,37 +739,45 @@ struct Engine:
         global_concurrency: Int = 0,
         rate_limit: Int = 0,
         rate_period_ms: Int = 60000,
+        partition_key: String = "",
     ) raises -> Int:
         """Claim and run eligible enqueued workflows (lowest priority number, then oldest first).
 
         Limits (0 = unlimited): worker_concurrency counts this executor's PENDING workflows,
-        global_concurrency all PENDING in the queue, rate_limit starts per rate_period_ms.
-        Claims use a conditional UPDATE, so concurrent dispatchers never double-run an id.
-        Returns the number of workflows run (failed ones count; their error is stored).
+        global_concurrency all PENDING in the queue, rate_limit starts per rate_period_ms. With a
+        `partition_key` only that partition is considered and the limits apply within it. Delayed
+        workflows are skipped until due. Claims use a conditional UPDATE, so concurrent dispatchers
+        never double-run an id. Returns the number of workflows run (failed ones count).
         """
+        var pk = String()
+        var pka = List[Value]()
+        if partition_key != "":
+            pk = " AND COALESCE(queue_partition_key,'')=?"
+            pka.append(Value(partition_key))
         var cap = 1000000
         var pending_all = self.db.query(
-            "SELECT COUNT(*) FROM workflow_status WHERE queue=? AND status=?",
-            P(queue, PENDING))[0][0].int()
+            "SELECT COUNT(*) FROM workflow_status WHERE queue=? AND status=?" + pk,
+            P(queue, PENDING) + pka.copy())[0][0].int()
         var pending_me = self.db.query(
-            "SELECT COUNT(*) FROM workflow_status WHERE queue=? AND status=? AND executor_id=?",
-            P(queue, PENDING, self.executor))[0][0].int()
+            "SELECT COUNT(*) FROM workflow_status WHERE queue=? AND status=? AND executor_id=?" + pk,
+            P(queue, PENDING, self.executor) + pka.copy())[0][0].int()
         if worker_concurrency > 0:
             cap = min(cap, worker_concurrency - pending_me)
         if global_concurrency > 0:
             cap = min(cap, global_concurrency - pending_all)
         if rate_limit > 0:
             var started = self.db.query(
-                "SELECT COUNT(*) FROM workflow_status WHERE queue=? AND started_at>?",
-                P(queue, now_ms() - rate_period_ms))[0][0].int()
+                "SELECT COUNT(*) FROM workflow_status WHERE queue=? AND started_at>?" + pk,
+                P(queue, now_ms() - rate_period_ms) + pka.copy())[0][0].int()
             cap = min(cap, rate_limit - started)
         if cap <= 0:
             return 0
         var rows = self.db.query(
-            "SELECT id FROM workflow_status WHERE queue=? AND status=?"
-            " AND (COALESCE(app_version,'')=? OR COALESCE(app_version,'')='' OR ?='')"
+            "SELECT id FROM workflow_status WHERE queue=? AND status=?" + pk
+            + " AND (COALESCE(app_version,'')=? OR COALESCE(app_version,'')='' OR ?='')"
+            " AND COALESCE(delay_until,0)<=?"
             " ORDER BY priority, created_at, id LIMIT ?",
-            P(queue, ENQUEUED, self.app_version, self.app_version, cap),
+            P(queue, ENQUEUED) + pka.copy() + P(self.app_version, self.app_version, now_ms(), cap),
         )
         var claimed = List[String]()
         for r in rows:
@@ -777,6 +795,28 @@ struct Engine:
             except:
                 pass  # outcome (ERROR) is persisted by _execute
         return len(claimed)
+
+    def dispatch_partitions(
+        mut self,
+        queue: String,
+        partition_concurrency: Int = 0,
+        partition_worker_concurrency: Int = 0,
+        partition_rate_limit: Int = 0,
+        rate_period_ms: Int = 60000,
+    ) raises -> Int:
+        """Dispatch every partition that has enqueued work, each under its own limits: one busy key
+        cannot starve the others."""
+        var keys = self.db.query(
+            "SELECT DISTINCT COALESCE(queue_partition_key,'') FROM workflow_status WHERE queue=? AND status=?",
+            P(queue, ENQUEUED),
+        )
+        var total = 0
+        for k in keys:
+            total += self.dispatch(
+                queue, partition_worker_concurrency, partition_concurrency, partition_rate_limit,
+                rate_period_ms, k[0].text(),
+            )
+        return total
 
     # ---- recovery & management ----
     def recover(mut self, max_attempts: Int = 100) raises -> Int:

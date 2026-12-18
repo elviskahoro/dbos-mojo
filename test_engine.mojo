@@ -4,6 +4,7 @@ from db import Db
 from value import P
 from codec import IntC, StringC
 from value import sleep_ms
+from admin import delete_workflows, garbage_collect
 from engine import Engine, Ctx, send, get_event, now_ms, read_stream
 
 def url() raises -> String:
@@ -306,6 +307,40 @@ def test_blobs() raises:
     var small = d.query("SELECT output FROM workflow_status WHERE id='b2'", P())
     assert_equal(small[0][0].text(), "k:s")
 
+def test_partitions_and_delay() raises:
+    var d = fresh()
+    var e = mk(d)
+    for i in range(3):
+        e.enqueue("pq", "kid", "pa" + String(i), "a", partition_key="A")
+    e.enqueue("pq", "kid", "pb0", "b", partition_key="B")
+    # one running at a time per partition: A runs 1 of 3, B runs its 1
+    assert_equal(e.dispatch_partitions("pq", partition_concurrency=1), 2)
+    assert_equal(e.status("pb0").value(), "SUCCESS")
+    # PENDING-free now (they finished), so the next pass takes one more from A
+    assert_equal(e.dispatch_partitions("pq", partition_concurrency=1), 1)
+    # delayed workflows are not claimed until due
+    e.enqueue("dq", "kid", "dly", "d", delay_ms=60000)
+    assert_equal(e.dispatch("dq"), 0)
+    _ = d.execute("UPDATE workflow_status SET delay_until=1 WHERE id='dly'", P())
+    assert_equal(e.dispatch("dq"), 1)
+
+def test_retention() raises:
+    var d = fresh()
+    var e = mk(d)
+    _ = e.start("streamer", "g1")
+    _ = e.start("streamer", "g2")
+    _ = e.start("kid", "g3", "x")
+    e.enqueue("gq", "kid", "g4", "y")  # active: must survive
+    assert_equal(delete_workflows(d, ["g4"]), 0)
+    assert_equal(delete_workflows(d, ["g1"]), 1)
+    assert_equal(len(read_stream(d, "g1", "s").values), 0)  # streams and steps went with it
+    assert_equal(d.query("SELECT COUNT(*) FROM step_output WHERE wf='g1'", P())[0][0].int(), 0)
+    _ = d.execute("UPDATE workflow_status SET updated_at=5 WHERE id='g2'", P())
+    assert_equal(garbage_collect(d, older_than_ms=1000), 1)
+    assert_equal(garbage_collect(d, keep_latest=0), 0)
+    assert_true(Bool(e.status("g3")))
+    assert_true(Bool(e.status("g4")))
+
 def test_step_errors_retry_and_replay() raises:
     var d = fresh()
     var e = mk(d)
@@ -404,6 +439,8 @@ def main() raises:
     test_debounce()
     test_roles()
     test_blobs()
+    test_partitions_and_delay()
+    test_retention()
     test_step_errors_retry_and_replay()
     test_queue_priority_concurrency_dedup()
     test_rate_limit()

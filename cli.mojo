@@ -9,17 +9,19 @@ URL comes from --db or $DBOS_DATABASE_URL (sqlite:<path> or postgresql://...).
     steps <id>                                             recorded steps
     cancel <id>                                            cancel (and its children)
     resume <id> [--executor E]                             make runnable again (executor's recover() runs it)
+    delete <id>...                                         delete finished workflows and their data
+    gc [--older-than-ms T] [--keep N]                      retention: delete finished workflows older than T (epoch ms) / beyond the newest N
     schema                                                 print the schema version
 """
 from std.os import getenv
 from std.sys import argv
-from admin import workflows_json, workflow_json, steps_json, cancel_workflow, requeue_workflow
+from admin import workflows_json, workflow_json, steps_json, cancel_workflow, requeue_workflow, delete_workflows, garbage_collect
 from db import Db
 
 
 def usage() -> String:
     return (
-        "usage: cli.mojo [--db URL] list|get|steps|cancel|resume|schema ...\n"
+        "usage: cli.mojo [--db URL] list|get|steps|cancel|resume|delete|gc|schema ...\n"
         "  list [--status S] [--queue Q] [--name N] [--limit N]\n"
         "  get <id> | steps <id> | cancel <id> | resume <id> [--executor E] | schema"
     )
@@ -67,6 +69,13 @@ def main() raises:
         print("cancelled" if cancel_workflow(db, rest[1]) else "not cancellable")
     elif cmd == "resume" and len(rest) > 1:
         print("resumable" if requeue_workflow(db, rest[1], opt(rest, "--executor", "local")) else "not resumable")
+    elif cmd == "delete" and len(rest) > 1:
+        var ids = List[String]()
+        for j in range(1, len(rest)):
+            ids.append(rest[j])
+        print(delete_workflows(db, ids))
+    elif cmd == "gc":
+        print(garbage_collect(db, Int(opt(rest, "--older-than-ms", "0")), Int(opt(rest, "--keep", "0"))))
     elif cmd == "schema":
         print(db.schema_version())
     else:
