@@ -28,6 +28,9 @@ tasks:
       repository: https://github.com/elviskahoro/dbos-mojo.git
       ref: ${{ init.commit-sha }}
       fetch-full-depth: true
+  - key: mojo-otel
+    use: code
+    run: git clone --depth 1 https://github.com/elviskahoro/mojo-otel.git vendor/mojo-otel
   - key: trunk-install
     run: |
       set -euo pipefail
@@ -48,7 +51,7 @@ tasks:
       "$HOME/mojo-venv/bin/pip" install -q --pre mojo --index-url https://whl.modular.com/nightly/simple/ --extra-index-url https://pypi.org/simple/
       echo "$HOME/mojo-venv/bin" >> "$RWX_ENV/PATH"
   - key: mojo-check-pr
-    use: [code, mojo, trunk-install]
+    use: [code, mojo-otel, mojo, trunk-install]
     if: ${{ init.event-type == 'pull_request' }}
     timeout: 40m
     env:
@@ -58,7 +61,7 @@ tasks:
       git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || git fetch -q https://github.com/elviskahoro/dbos-mojo.git "${BASE_SHA}"
       trunk check --upstream="$(git merge-base "${BASE_SHA}" HEAD)" --filter=mojo-check --ci < /dev/null
   - key: mojo-check-all
-    use: [code, mojo, trunk-install]
+    use: [code, mojo-otel, mojo, trunk-install]
     if: ${{ init.event-type == 'push' }}
     timeout: 60m
     run: trunk check --all --filter=mojo-check --ci < /dev/null
