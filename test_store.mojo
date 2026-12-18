@@ -1,17 +1,18 @@
 from std.testing import assert_equal
 from db import Db
-from std.python import Python
+from value import P
+from std.os import getenv
 from durable import Workflow, DurableObject
 
 def url(path: String) raises -> String:
     # DBOS_TEST_URL selects Postgres; default is a Turso file per test.
-    var u = Python.import_module("os").environ.get("DBOS_TEST_URL", "")
-    return String(u) if String(u) != "" else "sqlite:" + path
+    var u = getenv("DBOS_TEST_URL", "")
+    return u if String(u) != "" else "sqlite:" + path
 
 def reset(path: String) raises:
     var d = Db(url(path))
-    _ = d.execute("DELETE FROM object_state", Python.tuple())
-    _ = d.execute("DELETE FROM step_output", Python.tuple())
+    _ = d.execute("DELETE FROM object_state", P())
+    _ = d.execute("DELETE FROM step_output", P())
 
 def run(path: String, crash_after: Int) raises -> Int:
     var s = Db(url(path))

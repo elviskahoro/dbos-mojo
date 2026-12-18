@@ -1,16 +1,17 @@
 from std.testing import assert_equal, assert_true, assert_false, assert_raises
-from std.python import Python
+from std.os import getenv
 from db import Db
+from value import P
 from engine import Engine, Ctx, send, get_event, now_ms
 
 def url() raises -> String:
-    var u = Python.import_module("os").environ.get("DBOS_TEST_URL", "sqlite:/tmp/dbos_engine_test.db")
-    return String(u)
+    var u = getenv("DBOS_TEST_URL", "sqlite:/tmp/dbos_engine_test.db")
+    return u
 
 def fresh() raises -> Db:
     var d = Db(url())
     for t in ["object_state", "step_output", "workflow_status", "notifications", "workflow_events"]:
-        _ = d.execute("DELETE FROM " + t, Python.tuple())
+        _ = d.execute("DELETE FROM " + t, P())
     return d^
 
 # side-effect counters live in the db so tests can see how often steps really ran
@@ -18,7 +19,7 @@ def bump(arg: String) raises -> String:
     var d = Db(url())
     _ = d.execute(
         "INSERT INTO object_state VALUES('runs','x',?,'1') ON CONFLICT(name,id,key) DO UPDATE"
-        " SET value=CAST(CAST(object_state.value AS INTEGER)+1 AS TEXT)", Python.tuple(arg))
+        " SET value=CAST(CAST(object_state.value AS INTEGER)+1 AS TEXT)", P(arg))
     return "did-" + arg
 
 def runs(d: Db, key: String) raises -> Int:
@@ -97,7 +98,7 @@ def test_crash_and_recover() raises:
     with assert_raises():
         _ = e.start("crashy", "c1", "crash")
     # simulate the process dying before it could record ERROR: back to PENDING
-    _ = d.execute("UPDATE workflow_status SET status='PENDING', input='ok' WHERE id='c1'", Python.tuple())
+    _ = d.execute("UPDATE workflow_status SET status='PENDING', input='ok' WHERE id='c1'", P())
     assert_equal(e.recover(), 1)
     assert_equal(e.status("c1").value(), "SUCCESS")
     assert_equal(runs(d, "a"), 1)  # step a not re-run

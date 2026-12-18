@@ -5,7 +5,8 @@ Native Mojo port of DBOS durable execution (reference: `vendor/dbos-transact-py/
 | Module | What it is |
 | --- | --- |
 | `engine.mojo` | `Engine` + `Ctx`: workflows, steps (retries, recorded errors), durable sleep, send/recv, events, queues (priority, dedup, worker/global concurrency, rate limit), recovery, cancel/resume/fork, deadlines, cron scheduling |
-| `db.mojo` | `Db`: SQL backend over Python DB-API. Turso (`pyturso`, SQLite-compatible) or Postgres (`psycopg`), chosen by URL |
+| `db.mojo` | `Db`: native SQL backend, SQLite through `libsqlite3` FFI (`sqlite:<path>`). No Python. Postgres via `libpq` is the next backend |
+| `value.mojo` | `Value` (NULL/int/text), `P(...)` parameter lists, native clock (`now_ms`, `sleep_ms`) |
 | `cron.mojo` | 5-field cron (`*`, `*/n`, ranges, lists), UTC, POSIX day-of-month/day-of-week rule |
 | `json.mojo` | JSON for flat string lists/objects |
 | `durable.mojo`, `store.mojo` | `DurableObject` (get/set/`get_many`/`set_many` (one transaction)/keys/clear/`clear_all`, checkpointed `set_step`/`incr_step`) over a `Store` trait |
@@ -28,16 +29,12 @@ _ = e.recover()                               # after a crash: resume PENDING wo
 
 ## Setup and tests
 
-The Turso and Postgres backends use Mojo's Python interop, so **`MOJO_PYTHON` (a Python with `pyturso` and `psycopg[binary]`) and `MOJO_PYTHON_LIBRARY` (path to `libpython3.x.so`) must be set**. Without them Mojo aborts with `symbol not found: PyRun_SimpleString`. The journal backend needs neither.
+Pure Mojo plus `libsqlite3.so.0` on the loader path; no Python at runtime.
 
 ```
-uv venv .venv && uv pip install --python .venv/bin/python mojo pyturso 'psycopg[binary]' \
-  --extra-index-url https://modular.gateway.scarf.sh/simple/
-MOJO=.venv/bin/mojo PY=.venv/bin/python LIBPY=/usr/lib64/libpython3.13.so.1.0 ./run-tests.sh
+uv venv .venv && uv pip install --python .venv/bin/python mojo --extra-index-url https://modular.gateway.scarf.sh/simple/
+MOJO=.venv/bin/mojo ./run-tests.sh
 ```
-
-Run the engine suite on Postgres with `DBOS_TEST_URL=postgresql://user@host:5433/db ./run-tests.sh test_engine.mojo test_store.mojo`.
-The Postgres database must be `UTF8` (`createdb -E UTF8 -T template0`); with `SQL_ASCII` psycopg returns bytes and strings come back as `b'..'`.
 
 ## Differences from DBOS / not ported
 

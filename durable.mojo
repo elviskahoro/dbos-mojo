@@ -17,7 +17,7 @@ struct Workflow(Movable):
         self.id = id
         self.next_step = 0
 
-    def begin_step[S: Store](mut self, journal: S) -> Tuple[Int, Optional[String]]:
+    def begin_step[S: Store](mut self, journal: S) raises -> Tuple[Int, Optional[String]]:
         """Reserve the next step id; returns the recorded output if the step already ran."""
         var n = self.next_step
         self.next_step += 1

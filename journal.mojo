@@ -117,7 +117,7 @@ struct Journal(Movable, Store):
         self._append("W\t" + wf + "\t" + String(step) + "\t" + escape(output))
         self.steps[wf + "\t" + String(step)] = output
 
-    def step_output(self, wf: String, step: Int) -> Optional[String]:
+    def step_output(self, wf: String, step: Int) raises -> Optional[String]:
         var k = wf + "\t" + String(step)
         if k in self.steps:
             try:
