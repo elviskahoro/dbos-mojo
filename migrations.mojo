@@ -43,4 +43,9 @@ def migrations() -> List[List[String]]:
         " value TEXT, closed INTEGER DEFAULT 0, PRIMARY KEY(wf, key, seq))"
     )
     m.append(v2^)
+
+    # 3: application version (executor-version routing)
+    var v3 = List[String]()
+    v3.append("ALTER TABLE workflow_status ADD COLUMN app_version TEXT")
+    m.append(v3^)
     return m^

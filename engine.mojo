@@ -40,17 +40,18 @@ def insert_workflow(
     dedup_id: String = "",
     timeout_ms: Int = 0,
     parent_id: String = "",
+    app_version: String = "",
 ) raises -> Bool:
     """Create the status row; False if the id already exists (idempotent start)."""
     var now = now_ms()
     var deadline = (now + timeout_ms) if timeout_ms > 0 else 0
     var n = db.execute(
         "INSERT INTO workflow_status(id,name,status,input,queue,priority,dedup_id,"
-        "created_at,updated_at,deadline,executor_id,started_at,parent_id)"
-        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
+        "created_at,updated_at,deadline,executor_id,started_at,parent_id,app_version)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
         P(
             wf_id, name, status, input, queue, priority, dedup_id, now, now, deadline,
-            executor, now if status == PENDING else 0, parent_id,
+            executor, now if status == PENDING else 0, parent_id, app_version,
         ),
     )
     return n == 1
@@ -63,6 +64,7 @@ struct Ctx:
     var wf_id: String
     var next_step: Int
     var executor: String
+    var app_version: String
     var fns: ArcPointer[Dict[String, def(mut Self, String) raises thin -> String]]
 
     def __init__(
@@ -70,18 +72,21 @@ struct Ctx:
         db: Db,
         wf_id: String,
         executor: String,
+        app_version: String,
         fns: ArcPointer[Dict[String, def(mut Self, String) raises thin -> String]],
     ):
         self.db = db.copy()
         self.wf_id = wf_id
         self.next_step = 0
         self.executor = executor
+        self.app_version = app_version
         self.fns = fns
 
     @staticmethod
     def execute(
         mut db: Db,
         executor: String,
+        app_version: String,
         fns: ArcPointer[Dict[String, def(mut Self, String) raises thin -> String]],
         wf_id: String,
     ) raises -> String:
@@ -94,7 +99,7 @@ struct Ctx:
         if name not in fns[]:
             raise Error("workflow '" + name + "' is not registered")
         var f = fns[][name]
-        var ctx = Ctx(db, wf_id, executor, fns)
+        var ctx = Ctx(db, wf_id, executor, app_version, fns)
         try:
             var out = f(ctx, input)
             _ = db.execute(
@@ -114,6 +119,7 @@ struct Ctx:
     def finish(
         mut db: Db,
         executor: String,
+        app_version: String,
         fns: ArcPointer[Dict[String, def(mut Self, String) raises thin -> String]],
         wf_id: String,
     ) raises -> String:
@@ -129,7 +135,7 @@ struct Ctx:
             raise Error(st + ": " + rows[0][2].text())
         if st == ENQUEUED:
             raise Error("workflow " + wf_id + " is enqueued; use dispatch()")
-        return Ctx.execute(db, executor, fns, wf_id)
+        return Ctx.execute(db, executor, app_version, fns, wf_id)
 
     def start_child(
         mut self, name: String, input: String = "", child_id: String = "", timeout_ms: Int = 0
@@ -148,10 +154,11 @@ struct Ctx:
         self._check_live()
         var id = child_id if child_id != "" else self.wf_id + "-c" + String(n)
         _ = insert_workflow(
-            self.db, self.executor, id, name, input, PENDING, timeout_ms=timeout_ms, parent_id=self.wf_id
+            self.db, self.executor, id, name, input, PENDING, timeout_ms=timeout_ms, parent_id=self.wf_id,
+            app_version=self.app_version,
         )
         try:
-            var out = Ctx.finish(self.db, self.executor, self.fns, id)
+            var out = Ctx.finish(self.db, self.executor, self.app_version, self.fns, id)
             self._record(n, "DBOS.child:" + name, out, None)
             return out
         except e:
@@ -171,7 +178,8 @@ struct Ctx:
         self._check_live()
         var id = child_id if child_id != "" else self.wf_id + "-c" + String(n)
         _ = insert_workflow(
-            self.db, self.executor, id, name, input, ENQUEUED, queue, priority, parent_id=self.wf_id
+            self.db, self.executor, id, name, input, ENQUEUED, queue, priority, parent_id=self.wf_id,
+            app_version=self.app_version,
         )
         self._record(n, "DBOS.enqueueChild:" + name, id, None)
         return id
@@ -321,6 +329,35 @@ struct Ctx:
                     delay *= 2
         self._record(n, name, "", last)
         raise Error(last)
+
+    def _step_name(mut self, n: Int) raises -> Optional[String]:
+        var rows = self.db.query("SELECT COALESCE(name,'') FROM step_output WHERE wf=? AND step=?", P(self.wf_id, n))
+        if len(rows) == 0:
+            return None
+        return rows[0][0].text()
+
+    def patch(mut self, name: String) raises -> Bool:
+        """Safe code change for in-flight workflows. True: run the new code (a new execution, or one that
+        has not yet reached this point). False: this execution already ran the old code here, so keep it.
+        Put the new code under `if ctx.patch("x"):` and the old code in the else branch."""
+        var label = "DBOS.patch:" + name
+        var have = self._step_name(self.next_step)
+        if not have:
+            self._check_live()
+            self._record(self.next_step, label, "", None)
+            self.next_step += 1
+            return True
+        if have.value() == label:
+            self.next_step += 1
+            return True
+        return False
+
+    def deprecate_patch(mut self, name: String) raises:
+        """Call once every execution that predates `patch(name)` has finished: drops the else branch.
+        Keeps the step numbering of executions that already recorded the marker."""
+        var have = self._step_name(self.next_step)
+        if have and have.value() == "DBOS.patch:" + name:
+            self.next_step += 1
 
     def sleep(mut self, ms: Int) raises:
         """Durable sleep: the wake-up time is checkpointed, so restarts do not restart the clock."""
@@ -508,11 +545,15 @@ struct Engine:
 
     var db: Db
     var executor: String
+    var app_version: String
     var fns: ArcPointer[Dict[String, WorkflowFn]]
 
-    def __init__(out self, db: Db, executor: String = "local"):
+    def __init__(out self, db: Db, executor: String = "local", app_version: String = ""):
+        """`app_version` tags the workflows this engine starts; queued and recovered workflows run only
+        on engines with the same version (an empty version on either side matches anything)."""
         self.db = db.copy()
         self.executor = executor
+        self.app_version = app_version
         self.fns = ArcPointer[Dict[String, WorkflowFn]](Dict[String, WorkflowFn]())
 
     def register(mut self, name: String, f: WorkflowFn):
@@ -570,14 +611,15 @@ struct Engine:
         timeout_ms: Int = 0,
     ) raises -> Bool:
         return insert_workflow(
-            self.db, self.executor, wf_id, name, input, status, queue, priority, dedup_id, timeout_ms
+            self.db, self.executor, wf_id, name, input, status, queue, priority, dedup_id, timeout_ms,
+            app_version=self.app_version,
         )
 
     def _execute(mut self, wf_id: String) raises -> String:
-        return Ctx.execute(self.db, self.executor, self.fns, wf_id)
+        return Ctx.execute(self.db, self.executor, self.app_version, self.fns, wf_id)
 
     def _finish(mut self, wf_id: String) raises -> String:
-        return Ctx.finish(self.db, self.executor, self.fns, wf_id)
+        return Ctx.finish(self.db, self.executor, self.app_version, self.fns, wf_id)
 
     def start(
         mut self, name: String, wf_id: String, input: String = "", timeout_ms: Int = 0
@@ -642,8 +684,9 @@ struct Engine:
             return 0
         var rows = self.db.query(
             "SELECT id FROM workflow_status WHERE queue=? AND status=?"
+            " AND (COALESCE(app_version,'')=? OR COALESCE(app_version,'')='' OR ?='')"
             " ORDER BY priority, created_at, id LIMIT ?",
-            P(queue, ENQUEUED, cap),
+            P(queue, ENQUEUED, self.app_version, self.app_version, cap),
         )
         var claimed = List[String]()
         for r in rows:
@@ -668,8 +711,10 @@ struct Engine:
         queue; others re-run now. Returns how many were recovered."""
         var rows = self.db.query(
             "SELECT id, COALESCE(queue,''), recovery_attempts FROM workflow_status"
-            " WHERE status=? AND executor_id=? ORDER BY created_at, id",
-            P(PENDING, self.executor),
+            " WHERE status=? AND executor_id=?"
+            " AND (COALESCE(app_version,'')=? OR COALESCE(app_version,'')='' OR ?='')"
+            " ORDER BY created_at, id",
+            P(PENDING, self.executor, self.app_version, self.app_version),
         )
         var todo = List[String]()
         var queued = List[Bool]()

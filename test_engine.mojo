@@ -116,6 +116,14 @@ def streamer(mut ctx: Ctx, input: String) raises -> String:
     ctx.close_stream("s")
     return "done"
 
+def patched(mut ctx: Ctx, input: String) raises -> String:
+    var first = ctx.step("first", bump, "pfirst")
+    var tag = String("old")
+    if ctx.patch("v2"):
+        tag = "new"
+    _ = ctx.step("second", bump, "psecond")
+    return first + tag
+
 def mk(d: Db) -> Engine:
     var e = Engine(d)
     e.register("two", two_steps)
@@ -129,6 +137,7 @@ def mk(d: Db) -> Engine:
     e.register("sts", sleep_then_step)
     e.register("typed", typed_wf)
     e.register("kid", kid)
+    e.register("patched", patched)
     e.register("streamer", streamer)
     e.register("parent", parent)
     e.register("parent_bad", parent_bad)
@@ -205,6 +214,27 @@ def test_streams() raises:
     var all = read_stream(d, "s1", "s")
     assert_equal(len(all.values), 3)
     assert_equal(len(read_stream(d, "s1", "s", all.next_offset).values), 0)
+
+def test_patch_and_versions() raises:
+    var d = fresh()
+    var e = mk(d)
+    # a brand-new execution takes the patched branch
+    assert_equal(e.start("patched", "pt1"), "did-pfirstnew")
+    # an execution that already passed this point on old code (step 1 recorded as 'second') keeps the old branch
+    _ = d.execute("INSERT INTO workflow_status(id,name,status,input,executor_id) VALUES('pt2','patched','PENDING','','local')", P())
+    _ = d.execute("INSERT INTO step_output(wf,step,name,output) VALUES('pt2',0,'first','did-pfirst')", P())
+    _ = d.execute("INSERT INTO step_output(wf,step,name,output) VALUES('pt2',1,'second','did-psecond')", P())
+    assert_equal(e.recover(), 1)
+    assert_equal(e.output("pt2").value(), "did-pfirstold")
+    # executor-version routing: v2 engine does not claim or recover v1 work
+    var e1 = Engine(d, "x1", "v1")
+    e1.register("kid", kid)
+    var e2 = Engine(d, "x2", "v2")
+    e2.register("kid", kid)
+    e1.enqueue("vq", "kid", "vk1", "a")
+    assert_equal(e2.dispatch("vq"), 0)
+    assert_equal(e1.dispatch("vq"), 1)
+    assert_equal(e1.status("vk1").value(), "SUCCESS")
 
 def test_step_errors_retry_and_replay() raises:
     var d = fresh()
@@ -295,6 +325,7 @@ def main() raises:
     test_typed_step()
     test_children()
     test_streams()
+    test_patch_and_versions()
     test_step_errors_retry_and_replay()
     test_queue_priority_concurrency_dedup()
     test_rate_limit()
