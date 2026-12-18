@@ -1,0 +1,30 @@
+version: 0.1
+cli:
+  version: 1.25.0
+plugins:
+  sources:
+    - id: mojo-check-plugin
+      ref: v0.2.0
+      uri: https://github.com/elviskahoro/oss-linter-trunk-mojo-check
+lint:
+  definitions:
+    - name: mojo-check
+      environment:
+        # Library files with relative imports can't compile standalone; check
+        # entry points only, with the package roots on the include path.
+        - name: MOJO_CHECK_ENTRYPOINTS
+          value: "test_*.mojo:cli.mojo:serve.mojo:seed.mojo:e2e/*.mojo"
+        - name: MOJO_CHECK_INCLUDE
+          value: "${workspace}"
+  enabled:
+    - mojo-check@SYSTEM
+  ignore:
+    - linters: [mojo-check]
+      paths:
+        - build/**
+        - .pixi/**
+        - vendor/**
+        # Need the mojo-otel repo (optional dependency); not available in CI.
+        - test_tracing.mojo
+        - tracing.mojo
+        - e2e/worker.mojo

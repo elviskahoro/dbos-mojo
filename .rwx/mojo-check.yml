@@ -1,0 +1,64 @@
+# Type-check Mojo entry points with the mojo-check Trunk plugin (blocking, Mojo 1.3.0 from pip).
+# PRs check only changed files; pushes to main check the whole tree.
+on:
+  github:
+    push:
+      init:
+        commit-sha: ${{ event.git.sha }}
+        event-type: push
+      if: ${{ event.git.branch == 'main' }}
+    pull_request:
+      init:
+        commit-sha: ${{ event.git.sha }}
+        base-sha: ${{ event.github.pull_request.pull_request.base.sha }}
+        event-type: pull_request
+  cli:
+    init:
+      commit-sha: ${{ event.git.sha }}
+      event-type: push
+
+base:
+  image: ubuntu:26.04
+  config: rwx/base 1.2.2
+
+tasks:
+  - key: code
+    call: git/clone 2.4.2
+    with:
+      repository: https://github.com/elviskahoro/dbos-mojo.git
+      ref: ${{ init.commit-sha }}
+      fetch-full-depth: true
+  - key: trunk-install
+    run: |
+      set -euo pipefail
+      v="1.25.0"
+      [[ "$(uname -m)" == "x86_64" ]] || { echo "x86_64 only" >&2; exit 1; }
+      a="$(mktemp)"; d="$(mktemp -d)"
+      curl -fsSL "https://trunk.io/releases/${v}/trunk-${v}-linux-x86_64.tar.gz" -o "$a"
+      echo "3845ff76a70cebb10e61a267ff719ffdccfa3ef6d877d51870a2c62b79603ab9  $a" | sha256sum -c -
+      tar -C "$d" -xzf "$a"
+      mkdir -p "$HOME/.local/bin"
+      install -m 755 "$(find "$d" -type f -name trunk -perm -u+x -print -quit)" "$HOME/.local/bin/trunk"
+      echo "$HOME/.local/bin" >> "$RWX_ENV/PATH"
+  - key: mojo
+    run: |
+      set -euo pipefail
+      sudo apt-get update -qq && sudo apt-get install -y -qq python3-venv
+      python3 -m venv "$HOME/mojo-venv"
+      "$HOME/mojo-venv/bin/pip" install -q mojo==1.3.0
+      echo "$HOME/mojo-venv/bin" >> "$RWX_ENV/PATH"
+  - key: mojo-check-pr
+    use: [code, mojo, trunk-install]
+    if: ${{ init.event-type == 'pull_request' }}
+    timeout: 40m
+    env:
+      BASE_SHA: ${{ init.base-sha }}
+    run: |
+      set -euo pipefail
+      git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || git fetch -q https://github.com/elviskahoro/dbos-mojo.git "${BASE_SHA}"
+      trunk check --upstream="$(git merge-base "${BASE_SHA}" HEAD)" --filter=mojo-check --ci < /dev/null
+  - key: mojo-check-all
+    use: [code, mojo, trunk-install]
+    if: ${{ init.event-type == 'push' }}
+    timeout: 60m
+    run: trunk check --all --filter=mojo-check --ci < /dev/null
