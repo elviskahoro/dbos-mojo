@@ -12,6 +12,7 @@ from std.memory import ArcPointer
 from cron import Cron
 from codec import Codec
 from db import Db
+from json import encode_list, decode_list
 from value import Value, P, now_ns, now_ms, sleep_ms
 
 comptime PENDING = "PENDING"
@@ -157,6 +158,14 @@ struct Ctx:
             self.db, self.executor, id, name, input, PENDING, timeout_ms=timeout_ms, parent_id=self.wf_id,
             app_version=self.app_version,
         )
+        _ = self.db.execute(
+            "UPDATE workflow_status SET"
+            " auth_user=(SELECT auth_user FROM workflow_status WHERE id=?),"
+            " assumed_role=(SELECT assumed_role FROM workflow_status WHERE id=?),"
+            " auth_roles=(SELECT auth_roles FROM workflow_status WHERE id=?)"
+            " WHERE id=? AND auth_user IS NULL AND auth_roles IS NULL",
+            P(self.wf_id, self.wf_id, self.wf_id, id),
+        )
         try:
             var out = Ctx.finish(self.db, self.executor, self.app_version, self.fns, id)
             self._record(n, "DBOS.child:" + name, out, None)
@@ -180,6 +189,14 @@ struct Ctx:
         _ = insert_workflow(
             self.db, self.executor, id, name, input, ENQUEUED, queue, priority, parent_id=self.wf_id,
             app_version=self.app_version,
+        )
+        _ = self.db.execute(
+            "UPDATE workflow_status SET"
+            " auth_user=(SELECT auth_user FROM workflow_status WHERE id=?),"
+            " assumed_role=(SELECT assumed_role FROM workflow_status WHERE id=?),"
+            " auth_roles=(SELECT auth_roles FROM workflow_status WHERE id=?)"
+            " WHERE id=? AND auth_user IS NULL AND auth_roles IS NULL",
+            P(self.wf_id, self.wf_id, self.wf_id, id),
         )
         self._record(n, "DBOS.enqueueChild:" + name, id, None)
         return id
@@ -329,6 +346,20 @@ struct Ctx:
                     delay *= 2
         self._record(n, name, "", last)
         raise Error(last)
+
+    def _ident(mut self, col: String) raises -> String:
+        var rows = self.db.query("SELECT COALESCE(" + col + ",'') FROM workflow_status WHERE id=?", P(self.wf_id))
+        return rows[0][0].text() if len(rows) > 0 else String()
+
+    def authenticated_user(mut self) raises -> String:
+        return self._ident("auth_user")
+
+    def assumed_role(mut self) raises -> String:
+        return self._ident("assumed_role")
+
+    def authenticated_roles(mut self) raises -> List[String]:
+        var s = self._ident("auth_roles")
+        return decode_list(s) if s != "" else List[String]()
 
     def _step_name(mut self, n: Int) raises -> Optional[String]:
         var rows = self.db.query("SELECT COALESCE(name,'') FROM step_output WHERE wf=? AND step=?", P(self.wf_id, n))
@@ -547,6 +578,7 @@ struct Engine:
     var executor: String
     var app_version: String
     var fns: ArcPointer[Dict[String, WorkflowFn]]
+    var required_roles: Dict[String, List[String]]
 
     def __init__(out self, db: Db, executor: String = "local", app_version: String = ""):
         """`app_version` tags the workflows this engine starts; queued and recovered workflows run only
@@ -555,9 +587,29 @@ struct Engine:
         self.executor = executor
         self.app_version = app_version
         self.fns = ArcPointer[Dict[String, WorkflowFn]](Dict[String, WorkflowFn]())
+        self.required_roles = Dict[String, List[String]]()
 
-    def register(mut self, name: String, f: WorkflowFn):
+    def register(mut self, name: String, f: WorkflowFn, required_roles: List[String] = List[String]()):
+        """Register a workflow. With `required_roles`, `start`/`enqueue` need a caller holding one of them."""
         self.fns[][name] = f
+        if len(required_roles) > 0:
+            self.required_roles[name] = required_roles.copy()
+
+    def _authorize(self, name: String, roles: List[String]) raises -> String:
+        """The role the workflow runs as: the first caller role that satisfies `required_roles`."""
+        if name not in self.required_roles:
+            return String()
+        for need in self.required_roles[name]:
+            for have in roles:
+                if need == have:
+                    return need
+        raise Error("not authorized to run workflow '" + name + "'")
+
+    def _identify(mut self, wf_id: String, user: String, role: String, roles: List[String]) raises:
+        _ = self.db.execute(
+            "UPDATE workflow_status SET auth_user=?, assumed_role=?, auth_roles=? WHERE id=?",
+            P(user, role, encode_list(roles), wf_id),
+        )
 
     # ---- status ----
     def status(mut self, wf_id: String) raises -> Optional[String]:
@@ -622,10 +674,19 @@ struct Engine:
         return Ctx.finish(self.db, self.executor, self.app_version, self.fns, wf_id)
 
     def start(
-        mut self, name: String, wf_id: String, input: String = "", timeout_ms: Int = 0
+        mut self,
+        name: String,
+        wf_id: String,
+        input: String = "",
+        timeout_ms: Int = 0,
+        user: String = "",
+        roles: List[String] = List[String](),
     ) raises -> String:
-        """Run a workflow synchronously. Starting an existing id returns its recorded result."""
-        _ = self._insert(wf_id, name, input, PENDING, timeout_ms=timeout_ms)
+        """Run a workflow synchronously. Starting an existing id returns its recorded result.
+        `user`/`roles` identify the caller and are checked against the workflow's required roles."""
+        var role = self._authorize(name, roles)
+        if self._insert(wf_id, name, input, PENDING, timeout_ms=timeout_ms) and (user != "" or len(roles) > 0):
+            self._identify(wf_id, user, role, roles)
         return self._finish(wf_id)
 
     # ---- queues ----
@@ -637,6 +698,8 @@ struct Engine:
         input: String = "",
         priority: Int = 0,
         dedup_id: String = "",
+        user: String = "",
+        roles: List[String] = List[String](),
     ) raises:
         """Add a workflow to `queue`. A dedup_id may be held by only one active workflow per queue."""
         if dedup_id != "":
@@ -647,7 +710,9 @@ struct Engine:
             )
             if len(rows) > 0:
                 raise Error("deduplication id '" + dedup_id + "' is already active in queue " + queue)
-        _ = self._insert(wf_id, name, input, ENQUEUED, queue, priority, dedup_id)
+        var role = self._authorize(name, roles)
+        if self._insert(wf_id, name, input, ENQUEUED, queue, priority, dedup_id) and (user != "" or len(roles) > 0):
+            self._identify(wf_id, user, role, roles)
 
     def dispatch(
         mut self,
@@ -786,6 +851,65 @@ struct Engine:
             self.db.rollback()
             raise Error(String(e))
         return self._execute(new_id)
+
+    # ---- debouncing ----
+    def debounce(
+        mut self, name: String, key: String, delay_ms: Int, input: String = "", max_delay_ms: Int = 0
+    ) raises -> String:
+        """Delay a workflow until `key` has been quiet for `delay_ms`. Each call within the window pushes
+        the start back and replaces the input; `max_delay_ms` (0 = none) caps the total wait since the
+        first call. Returns the id the workflow will run under. Fire due ones with `run_debounced`."""
+        var now = now_ms()
+        self.db.begin()
+        try:
+            var rows = self.db.query(
+                "SELECT wf_id, first_at FROM debounces WHERE wf_name=? AND key=?", P(name, key)
+            )
+            var id: String
+            var first: Int
+            if len(rows) > 0:
+                id = rows[0][0].text()
+                first = rows[0][1].int()
+            else:
+                id = "debounce-" + name + "-" + key + "-" + String(now_ns())
+                first = now
+            var fire = now + delay_ms
+            if max_delay_ms > 0:
+                fire = min(fire, first + max_delay_ms)
+            _ = self.db.execute(
+                "INSERT INTO debounces(wf_name,key,wf_id,input,first_at,fire_at) VALUES(?,?,?,?,?,?)"
+                " ON CONFLICT(wf_name,key) DO UPDATE SET input=excluded.input, fire_at=excluded.fire_at",
+                P(name, key, id, input, first, fire),
+            )
+            self.db.commit()
+            return id
+        except e:
+            self.db.rollback()
+            raise Error(String(e))
+
+    def run_debounced(mut self, now: Int = -1) raises -> Int:
+        """Start every debounced workflow whose quiet period has elapsed; returns how many. The claim is
+        a conditional DELETE, so several schedulers never start one twice."""
+        var t = now if now >= 0 else now_ms()
+        var rows = self.db.query(
+            "SELECT wf_name, key, wf_id, COALESCE(input,'') FROM debounces WHERE fire_at<=? ORDER BY fire_at",
+            P(t),
+        )
+        var fired = 0
+        for r in rows:
+            var n = self.db.execute(
+                "DELETE FROM debounces WHERE wf_name=? AND key=? AND wf_id=? AND fire_at<=?",
+                P(r[0].text(), r[1].text(), r[2].text(), t),
+            )
+            if n != 1:
+                continue
+            _ = self._insert(r[2].text(), r[0].text(), r[3].text(), PENDING)
+            fired += 1
+            try:
+                _ = self._finish(r[2].text())
+            except:
+                pass
+        return fired
 
     # ---- scheduling ----
     def run_schedule(

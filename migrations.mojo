@@ -48,4 +48,19 @@ def migrations() -> List[List[String]]:
     var v3 = List[String]()
     v3.append("ALTER TABLE workflow_status ADD COLUMN app_version TEXT")
     m.append(v3^)
+
+    # 4: debouncer
+    var v4 = List[String]()
+    v4.append(
+        "CREATE TABLE IF NOT EXISTS debounces(wf_name TEXT, key TEXT, wf_id TEXT, input TEXT,"
+        " first_at BIGINT, fire_at BIGINT, PRIMARY KEY(wf_name, key))"
+    )
+    m.append(v4^)
+
+    # 5: authenticated identity and roles
+    var v5 = List[String]()
+    v5.append("ALTER TABLE workflow_status ADD COLUMN auth_user TEXT")
+    v5.append("ALTER TABLE workflow_status ADD COLUMN assumed_role TEXT")
+    v5.append("ALTER TABLE workflow_status ADD COLUMN auth_roles TEXT")
+    m.append(v5^)
     return m^

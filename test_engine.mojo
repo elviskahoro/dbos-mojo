@@ -11,7 +11,7 @@ def url() raises -> String:
 
 def fresh() raises -> Db:
     var d = Db(url())
-    for t in ["object_state", "step_output", "workflow_status", "notifications", "workflow_events", "workflow_streams"]:
+    for t in ["object_state", "step_output", "workflow_status", "notifications", "workflow_events", "workflow_streams", "debounces"]:
         _ = d.execute("DELETE FROM " + t, P())
     return d^
 
@@ -124,6 +124,13 @@ def patched(mut ctx: Ctx, input: String) raises -> String:
     _ = ctx.step("second", bump, "psecond")
     return first + tag
 
+def whoami(mut ctx: Ctx, input: String) raises -> String:
+    var inner = ctx.start_child("whoami2", "")
+    return ctx.authenticated_user() + "/" + ctx.assumed_role() + "/" + String(len(ctx.authenticated_roles())) + "|" + inner
+
+def whoami2(mut ctx: Ctx, input: String) raises -> String:
+    return ctx.authenticated_user() + "/" + ctx.assumed_role()
+
 def mk(d: Db) -> Engine:
     var e = Engine(d)
     e.register("two", two_steps)
@@ -142,6 +149,8 @@ def mk(d: Db) -> Engine:
     e.register("parent", parent)
     e.register("parent_bad", parent_bad)
     e.register("parent_q", parent_q)
+    e.register("whoami", whoami, ["admin", "ops"])
+    e.register("whoami2", whoami2)
     return e^
 
 def test_idempotent_start() raises:
@@ -236,6 +245,35 @@ def test_patch_and_versions() raises:
     assert_equal(e1.dispatch("vq"), 1)
     assert_equal(e1.status("vk1").value(), "SUCCESS")
 
+def test_debounce() raises:
+    var d = fresh()
+    var e = mk(d)
+    var id1 = e.debounce("kid", "k", 1000, "a")
+    var id2 = e.debounce("kid", "k", 1000, "b")
+    assert_equal(id1, id2)  # same pending debounce
+    assert_equal(e.run_debounced(now_ms()), 0)  # still inside the quiet period
+    assert_equal(e.run_debounced(now_ms() + 5000), 1)
+    assert_equal(e.output(id1).value(), "k:b")  # latest input wins, ran once
+    assert_equal(runs(d, "kid-b"), 1)
+    assert_equal(runs(d, "kid-a"), 0)
+    assert_equal(e.run_debounced(now_ms() + 9000), 0)
+    # max delay caps repeated pushes
+    var s = now_ms()
+    var i3 = e.debounce("kid", "m", 10000, "x", max_delay_ms=50)
+    _ = e.debounce("kid", "m", 10000, "y", max_delay_ms=50)
+    assert_equal(e.run_debounced(s + 100), 1)
+    assert_equal(e.output(i3).value(), "k:y")
+
+def test_roles() raises:
+    var d = fresh()
+    var e = mk(d)
+    with assert_raises():
+        _ = e.start("whoami", "w0", user="eve", roles=["guest"])
+    with assert_raises():
+        _ = e.start("whoami", "w0b")
+    var r: List[String] = ["ops", "dev"]
+    assert_equal(e.start("whoami", "w1", user="ann", roles=r), "ann/ops/2|ann/ops")  # child inherits identity
+
 def test_step_errors_retry_and_replay() raises:
     var d = fresh()
     var e = mk(d)
@@ -326,6 +364,8 @@ def main() raises:
     test_children()
     test_streams()
     test_patch_and_versions()
+    test_debounce()
+    test_roles()
     test_step_errors_retry_and_replay()
     test_queue_priority_concurrency_dedup()
     test_rate_limit()
