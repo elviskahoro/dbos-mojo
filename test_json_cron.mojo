@@ -17,6 +17,11 @@ def test_json() raises:
     assert_equal(len(decode_list("[]")), 0)
     with assert_raises():
         _ = decode_list("[1]")
+    assert_equal(decode_list('["\\u00e9\\ud83d\\ude00"]')[0], "é😀")
+    var c = List[String]()
+    c.append("a\x01b")
+    assert_equal(encode_list(c), '["a\\u0001b"]')
+    assert_equal(decode_list(encode_list(c))[0], "a\x01b")
 
 def test_cron() raises:
     var t0 = days_from_civil(2026, 12, 17) * 86400  # Thursday 00:00 UTC
