@@ -1,7 +1,8 @@
 from std.testing import assert_equal, assert_true, assert_raises
-from std.python import Python
+from std.os import getenv
 from codec import Codec, IntC, FloatC, BoolC, StringC
 from db import Db
+from value import P
 from journal import Journal
 from durable import Workflow, DurableObject
 from json import encode_list, decode_list
@@ -29,13 +30,13 @@ struct PointC(Codec):
         return Point(Int(l[0]), l[1])
 
 def url() raises -> String:
-    var u = String(Python.import_module("os").environ.get("DBOS_TEST_URL", ""))
+    var u = getenv("DBOS_TEST_URL", "")
     return u if u != "" else "sqlite:/tmp/dbos_mojo_codec.db"
 
 def test_typed() raises:
     var db = Db(url())
-    _ = db.execute("DELETE FROM object_state", Python.tuple())
-    _ = db.execute("DELETE FROM step_output", Python.tuple())
+    _ = db.execute("DELETE FROM object_state", P())
+    _ = db.execute("DELETE FROM step_output", P())
     var o = DurableObject("Typed", "1")
     o.set_as[IntC](db, "n", -7)
     o.set_as[FloatC](db, "f", 2.5)
