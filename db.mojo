@@ -9,6 +9,7 @@ from std.memory import ArcPointer
 from store import Store
 from migrations import migrations
 from blobs import BlobStore
+from trace import TraceBuffer
 from value import Value, Row, Rows, P
 
 comptime _ROW = 100
@@ -231,10 +232,12 @@ struct Db(Copyable, Store):
     var conn: ArcPointer[_Conn]
     var in_tx: Bool
     var blobs: BlobStore
+    var trace: ArcPointer[TraceBuffer]
 
     def __init__(out self, url: String) raises:
         self.in_tx = False
         self.blobs = BlobStore()
+        self.trace = ArcPointer[TraceBuffer](TraceBuffer())
         if not (url.startswith("sqlite:") or url.startswith("postgres")):
             raise Error("unsupported database url (want sqlite:<path> or postgresql://...): " + url)
         self.conn = ArcPointer[_Conn](_Conn(url))
@@ -281,6 +284,23 @@ struct Db(Copyable, Store):
     def enable_blobs(mut self, dir: String, threshold: Int) raises:
         """Store workflow inputs/outputs and step results longer than `threshold` bytes as files in `dir`."""
         self.blobs = BlobStore(dir, threshold)
+
+    def enable_tracing(
+        mut self,
+        app_id: String = "",
+        semconv: Bool = False,
+        attr_keys: List[String] = List[String](),
+        attr_values: List[String] = List[String](),
+    ):
+        """Record a span for every workflow and checkpointed operation (workflows, steps, sleep, send, recv,
+        events, results). Export them with `tracing.TraceExporter`. `semconv` switches attribute names to
+        the `dbos.*` OpenTelemetry style; `attr_keys`/`attr_values` are added verbatim to every span.
+        Copies of this `Db` share the buffer, so enable it before building the engine."""
+        self.trace[].enabled = True
+        self.trace[].semconv = semconv
+        self.trace[].app_id = app_id
+        self.trace[].extra_keys = attr_keys.copy()
+        self.trace[].extra_values = attr_values.copy()
 
     def pack(self, s: String) raises -> String:
         return self.blobs.pack(s)

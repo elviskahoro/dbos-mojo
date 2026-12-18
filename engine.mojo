@@ -13,6 +13,7 @@ from cron import Cron
 from codec import Codec
 from admin import cancel_workflow
 from db import Db
+from trace import TraceRecord
 from json import encode_list, decode_list
 from value import Value, P, now_ns, now_ms, sleep_ms
 
@@ -67,6 +68,10 @@ struct Ctx:
     var next_step: Int
     var executor: String
     var app_version: String
+    var span_key: String
+    var parent_span_key: String
+    var trace_key: String
+    var op_start: Int
     var fns: ArcPointer[Dict[String, def(mut Self, String) raises thin -> String]]
 
     def __init__(
@@ -82,6 +87,10 @@ struct Ctx:
         self.next_step = 0
         self.executor = executor
         self.app_version = app_version
+        self.span_key = String()
+        self.parent_span_key = String()
+        self.trace_key = wf_id
+        self.op_start = 0
         self.fns = fns
 
     @staticmethod
@@ -102,8 +111,14 @@ struct Ctx:
             raise Error("workflow '" + name + "' is not registered")
         var f = fns[][name]
         var ctx = Ctx(db, wf_id, executor, app_version, fns)
+        var t0 = now_ns()
+        ctx._begin_trace()
         try:
             var out = f(ctx, input)
+            try:
+                ctx._end_trace(name, t0, String())
+            except:
+                pass  # tracing must never fail a workflow
             _ = db.execute(
                 "UPDATE workflow_status SET status=?, output=?, updated_at=? WHERE id=? AND status=?",
                 P(SUCCESS, db.pack(out), now_ms(), wf_id, PENDING),
@@ -111,11 +126,77 @@ struct Ctx:
             return out
         except e:
             var msg = String(e)
+            try:
+                ctx._end_trace(name, t0, msg)
+            except:
+                pass
             _ = db.execute(
                 "UPDATE workflow_status SET status=?, error=?, updated_at=? WHERE id=? AND status=?",
                 P(ERROR, msg, now_ms(), wf_id, PENDING),
             )
             raise Error(msg)
+
+    def _begin_trace(mut self) raises:
+        """Work out this workflow's span key, its parent's, and the trace it belongs to."""
+        if not self.db.trace[].enabled:
+            return
+        var rows = self.db.query(
+            "SELECT COALESCE(recovery_attempts,0), COALESCE(parent_id,'') FROM workflow_status WHERE id=?",
+            P(self.wf_id),
+        )
+        if len(rows) == 0:
+            return
+        self.span_key = self.wf_id + "#" + String(rows[0][0].int())
+        var parent = rows[0][1].text()
+        var root = self.wf_id
+        var depth = 0
+        var cur = parent
+        while cur != "" and depth < 64:
+            var pr = self.db.query(
+                "SELECT COALESCE(parent_id,''), COALESCE(recovery_attempts,0) FROM workflow_status WHERE id=?",
+                P(cur),
+            )
+            if len(pr) == 0:
+                break
+            if depth == 0:
+                self.parent_span_key = cur + "#" + String(pr[0][1].int())
+            root = cur
+            cur = pr[0][0].text()
+            depth += 1
+        self.trace_key = root
+
+    def _end_trace(mut self, name: String, start: Int, error: String) raises:
+        var t = self.db.trace
+        if not t[].enabled:
+            return
+        var rows = self.db.query(
+            "SELECT COALESCE(queue,''), COALESCE(auth_user,''), COALESCE(assumed_role,''), COALESCE(auth_roles,'')"
+            " FROM workflow_status WHERE id=?",
+            P(self.wf_id),
+        )
+        var r = TraceRecord(name, self.span_key, self.parent_span_key, self.trace_key)
+        r.start_ns = start
+        r.end_ns = now_ns()
+        r.add(t[].attr("operationUUID"), self.wf_id)
+        r.add(t[].attr("operationType"), "workflow")
+        if t[].app_id != "":
+            r.add(t[].attr("applicationID"), t[].app_id)
+        if self.app_version != "":
+            r.add(t[].attr("applicationVersion"), self.app_version)
+        r.add(t[].attr("executorID"), self.executor)
+        if len(rows) > 0:
+            if rows[0][0].text() != "":
+                r.add(t[].attr("queueName"), rows[0][0].text())
+            if rows[0][1].text() != "":
+                r.add(t[].attr("authenticatedUser"), rows[0][1].text())
+            if rows[0][3].text() != "":
+                r.add(t[].attr("authenticatedUserRoles"), rows[0][3].text())
+            if rows[0][2].text() != "":
+                r.add(t[].attr("authenticatedUserAssumedRole"), rows[0][2].text())
+        for i in range(len(t[].extra_keys)):
+            r.add(t[].extra_keys[i], t[].extra_values[i])
+        r.error = error
+        t[].push(r^)
 
     @staticmethod
     def finish(
@@ -264,9 +345,35 @@ struct Ctx:
             return None
         return (self.db.unpack(rows[0][0].text()), rows[0][1].text(), rows[0][2].int() == 1)
 
+    def _span(mut self, name: String, n: Int, start: Int, error: String) raises:
+        """Append a finished span for the checkpointed operation `name` (no-op unless tracing is on)."""
+        var t = self.db.trace
+        if not t[].enabled:
+            return
+        var end = now_ns()
+        var r = TraceRecord(name, self.span_key + "/" + String(n), self.span_key, self.trace_key)
+        r.start_ns = start if start > 0 else end
+        r.end_ns = end
+        var op = String("step")
+        if name.startswith("DBOS."):
+            op = String(name[byte=5:])
+        r.add(t[].attr("operationUUID"), self.wf_id)
+        r.add(t[].attr("operationType"), op)
+        if t[].app_id != "":
+            r.add(t[].attr("applicationID"), t[].app_id)
+        if self.app_version != "":
+            r.add(t[].attr("applicationVersion"), self.app_version)
+        r.add(t[].attr("executorID"), self.executor)
+        for i in range(len(t[].extra_keys)):
+            r.add(t[].extra_keys[i], t[].extra_values[i])
+        r.error = error
+        t[].push(r^)
+
     def _record(
         mut self, n: Int, name: String, output: String, error: Optional[String]
     ) raises:
+        self._span(name, n, self.op_start, error.value() if error else String())
+        self.op_start = 0
         if error:
             _ = self.db.execute(
                 "INSERT INTO step_output(wf,step,name,output,error) VALUES(?,?,?,NULL,?)"
@@ -298,6 +405,7 @@ struct Ctx:
                 raise Error(r[1])
             return r[0]
         self._check_live()
+        self.op_start = now_ns()
         var delay = backoff_ms
         var last = String()
         var ok = False
@@ -340,6 +448,7 @@ struct Ctx:
                 raise Error(r[1])
             return Out.decode(r[0])
         self._check_live()
+        self.op_start = now_ns()
         var delay = backoff_ms
         var last = String()
         for attempt in range(max_attempts):
