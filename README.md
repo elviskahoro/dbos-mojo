@@ -11,6 +11,9 @@ Native Mojo port of DBOS durable execution (reference: `vendor/dbos-transact-py/
 | `json.mojo` | JSON for flat string lists/objects |
 | `durable.mojo`, `store.mojo` | `DurableObject` (get/set/`get_many`/`set_many` (one transaction)/keys/clear/`clear_all`, checkpointed `set_step`/`incr_step`) over a `Store` trait |
 | `codec.mojo` | Typed values: `Codec` trait with `StringC`, `IntC`, `FloatC`, `BoolC`; write your own for structs. `get_as[C]` / `set_as[C]` / `set_step_as[C]` on `DurableObject`; `Key[C]("name")` binds a key to its codec so `read`/`write`/`write_step` take the type from the key; decoding raises on a mistyped value |
+| `migrations.mojo` | Ordered schema migrations; `Db` applies pending ones at open, serialized across processes, and records `schema_version` |
+| `blobs.mojo` | External storage: `db.enable_blobs(dir, threshold)` keeps large inputs/outputs/step results as content-addressed files, with references in the database |
+| `admin.mojo`, `cli.mojo`, `server.mojo`, `serve.mojo` | JSON views plus cancel/resume that need no registry; CLI (`mojo run cli.mojo list\|get\|steps\|cancel\|resume\|schema`); HTTP admin server over FFI sockets (`mojo run serve.mojo <port>`) |
 | `journal.mojo` | dependency-free append-only file `Store` (no atomic multi-record transactions) |
 
 ```mojo
@@ -43,4 +46,8 @@ Postgres (database must be `UTF8`): `DBOS_TEST_URL=postgresql://user@host:5433/d
 - Workflows run synchronously in the calling process (no thread pool, no async); `dispatch` runs claimed workflows one after another. Claims are race-safe (conditional `UPDATE`), so several processes can dispatch one queue.
 - At-least-once steps, as in DBOS: a crash between a step's side effect and its checkpoint re-runs the step.
 - Values are typed through `Codec`s (string, int, float, bool built in; structs via a user codec). Encoding is plain text by design: this port is not meant to share a database with Python DBOS. JSON helpers cover flat string lists/objects only.
-- Not ported: child workflow API, streams, patching/versioning, debouncer, external storage, Kafka, roles, admin server, CLI, schema migrations, executor-version routing, workflow deadlines on running steps (checked at step boundaries only).
+- Also in the engine: child workflows (`start_child`, `enqueue_child`, `get_result`; ids derive from the parent step, cancel propagates), streams (`write_stream`/`close_stream`, `read_stream`), patching (`patch`/`deprecate_patch`), app-version routing for queues and recovery (`Engine(db, executor, app_version)`), a debouncer (`debounce`/`run_debounced`), roles (`register(..., required_roles)`, `start(..., user, roles)`, identity inherited by children), and deadline checks right after each running step.
+- Not ported:
+  - **Kafka consumers/producers.** They need `librdkafka` and a broker; nothing here could test a binding, so none is shipped.
+  - **Interrupting a running step.** Steps run synchronously, so a deadline or cancel takes effect when the step returns, not mid-step.
+  - **Pickle/portable-JSON payloads and sharing a database with Python DBOS** (out of scope by design).

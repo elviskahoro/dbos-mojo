@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# CLI smoke test against the database left by test_engine.mojo (run that first).
+# CLI smoke test; seeds its own workflow.
 set -e
 cd "$(dirname "$0")"
 M="${MOJO:-mojo}"; export DBOS_DATABASE_URL="${DBOS_TEST_URL:-sqlite:/tmp/dbos_engine_test.db}"
+"$M" run seed.mojo 2>&1 | grep -v Crashpad || true
 run() { "$M" run cli.mojo "$@" 2>&1 | grep -v Crashpad; }
 out=$(run get dl2);        echo "$out" | grep -q '"status":"CANCELLED"' || { echo "get failed: $out"; exit 1; }
 out=$(run list --status CANCELLED --name slowwf); echo "$out" | grep -q '"workflow_id":"dl2"' || { echo "list failed: $out"; exit 1; }
