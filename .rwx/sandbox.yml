@@ -1,0 +1,54 @@
+# Cloud sandbox for fast, repeatable Mojo runs (RWX sandboxes), Mojo nightly.
+#   rwx sandbox exec -- trunk check --all --filter=mojo-check
+#   rwx sandbox push                                   # sync local edits without running
+#   rwx sandbox stop                                   # tear down when finished
+# Local edits sync up before every exec and results sync back. The sandbox is
+# keyed by git branch + this file's path, so each worktree gets its own.
+on:
+  cli:
+    init:
+      commit-sha: ${{ event.git.sha }}
+
+base:
+  image: ubuntu:26.04
+  config: rwx/base 1.2.2
+
+tasks:
+  - key: code
+    call: git/clone 2.4.2
+    with:
+      preserve-git-dir: true
+      repository: https://github.com/elviskahoro/dbos-mojo.git
+      ref: ${{ init.commit-sha }}
+      github-token: ${{ github.token }}
+
+  - key: build-tools
+    run: |
+      sudo apt-get update -qq
+      sudo apt-get install -y -qq build-essential git python3-venv libsqlite3-dev
+
+  - key: mojo
+    run: |
+      set -euo pipefail
+      python3 -m venv "$HOME/mojo-venv"
+      "$HOME/mojo-venv/bin/pip" install -q --pre mojo --index-url https://whl.modular.com/nightly/simple/ --extra-index-url https://pypi.org/simple/
+      echo "$HOME/mojo-venv/bin" >> "$RWX_ENV/PATH"
+
+  - key: trunk-install
+    run: |
+      set -euo pipefail
+      v="1.25.0"
+      [[ "$(uname -m)" == "x86_64" ]] || { echo "x86_64 only" >&2; exit 1; }
+      a="$(mktemp)"; d="$(mktemp -d)"
+      curl -fsSL "https://trunk.io/releases/${v}/trunk-${v}-linux-x86_64.tar.gz" -o "$a"
+      echo "3845ff76a70cebb10e61a267ff719ffdccfa3ef6d877d51870a2c62b79603ab9  $a" | sha256sum -c -
+      tar -C "$d" -xzf "$a"
+      mkdir -p "$HOME/.local/bin"
+      install -m 755 "$(find "$d" -type f -name trunk -perm -u+x -print -quit)" "$HOME/.local/bin/trunk"
+      echo "$HOME/.local/bin" >> "$RWX_ENV/PATH"
+
+  - key: sandbox
+    use: [code, build-tools, mojo, trunk-install]
+    runner:
+      cpus: 4
+    run: rwx-sandbox
