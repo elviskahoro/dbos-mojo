@@ -391,6 +391,38 @@ struct Ctx:
                 return None
             sleep_ms(20)
 
+    def _stream_append(mut self, key: String, value: String, closed: Bool, label: String) raises:
+        var n = self.next_step
+        self.next_step += 1
+        if self._recorded(n):
+            return
+        self._check_live()
+        self.db.begin()
+        try:
+            var rows = self.db.query(
+                "SELECT COALESCE(MAX(seq)+1,0), COALESCE(MAX(closed),0) FROM workflow_streams WHERE wf=? AND key=?",
+                P(self.wf_id, key),
+            )
+            if rows[0][1].int() == 1:
+                raise Error("stream '" + key + "' is closed")
+            _ = self.db.execute(
+                "INSERT INTO workflow_streams(wf,key,seq,value,closed) VALUES(?,?,?,?,?)",
+                P(self.wf_id, key, rows[0][0].int(), value, 1 if closed else 0),
+            )
+            self._record(n, label, "", None)
+            self.db.commit()
+        except e:
+            self.db.rollback()
+            raise Error(String(e))
+
+    def write_stream(mut self, key: String, value: String) raises:
+        """Append a value to this workflow's stream `key` (exactly once across replays)."""
+        self._stream_append(key, value, False, "DBOS.writeStream")
+
+    def close_stream(mut self, key: String) raises:
+        """End the stream; readers see `closed`. Writing after close raises."""
+        self._stream_append(key, "", True, "DBOS.closeStream")
+
     def set_event(mut self, key: String, value: String) raises:
         var n = self.next_step
         self.next_step += 1
@@ -422,6 +454,40 @@ def get_event(db: Db, wf_id: String, key: String, timeout_ms: Int = 0) raises ->
             return rows[0][0].text()
         if now_ms() >= deadline:
             return None
+        sleep_ms(20)
+
+
+struct StreamRead(Movable):
+    var values: List[String]
+    var next_offset: Int
+    var closed: Bool
+
+    def __init__(out self):
+        self.values = List[String]()
+        self.next_offset = 0
+        self.closed = False
+
+
+def read_stream(db: Db, wf_id: String, key: String, offset: Int = 0, timeout_ms: Int = 0) raises -> StreamRead:
+    """Values written to a workflow's stream at positions >= offset. Waits up to timeout_ms for the
+    first new value (or the close marker). Pass `next_offset` back in to continue; stop when `closed`."""
+    var d = db.copy()
+    var deadline = now_ms() + timeout_ms
+    while True:
+        var out = StreamRead()
+        out.next_offset = offset
+        var rows = d.query(
+            "SELECT seq, value, closed FROM workflow_streams WHERE wf=? AND key=? AND seq>=? ORDER BY seq",
+            P(wf_id, key, offset),
+        )
+        for r in rows:
+            out.next_offset = r[0].int() + 1
+            if r[2].int() == 1:
+                out.closed = True
+            else:
+                out.values.append(r[1].text())
+        if len(rows) > 0 or now_ms() >= deadline:
+            return out^
         sleep_ms(20)
 
 

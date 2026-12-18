@@ -35,4 +35,12 @@ def migrations() -> List[List[String]]:
         " PRIMARY KEY(wf, key))"
     )
     m.append(v1^)
+
+    # 2: workflow streams
+    var v2 = List[String]()
+    v2.append(
+        "CREATE TABLE IF NOT EXISTS workflow_streams(wf TEXT, key TEXT, seq INTEGER,"
+        " value TEXT, closed INTEGER DEFAULT 0, PRIMARY KEY(wf, key, seq))"
+    )
+    m.append(v2^)
     return m^

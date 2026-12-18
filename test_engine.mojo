@@ -3,7 +3,7 @@ from std.os import getenv
 from db import Db
 from value import P
 from codec import IntC, StringC
-from engine import Engine, Ctx, send, get_event, now_ms
+from engine import Engine, Ctx, send, get_event, now_ms, read_stream
 
 def url() raises -> String:
     var u = getenv("DBOS_TEST_URL", "sqlite:/tmp/dbos_engine_test.db")
@@ -11,7 +11,7 @@ def url() raises -> String:
 
 def fresh() raises -> Db:
     var d = Db(url())
-    for t in ["object_state", "step_output", "workflow_status", "notifications", "workflow_events"]:
+    for t in ["object_state", "step_output", "workflow_status", "notifications", "workflow_events", "workflow_streams"]:
         _ = d.execute("DELETE FROM " + t, P())
     return d^
 
@@ -107,6 +107,15 @@ def parent_q(mut ctx: Ctx, input: String) raises -> String:
     var r = ctx.get_result(id, 2000)
     return id + "=" + r.value()
 
+def streamer(mut ctx: Ctx, input: String) raises -> String:
+    ctx.write_stream("s", "a")
+    ctx.write_stream("s", "b")
+    if input == "crash":
+        raise Error("process died")
+    ctx.write_stream("s", "c")
+    ctx.close_stream("s")
+    return "done"
+
 def mk(d: Db) -> Engine:
     var e = Engine(d)
     e.register("two", two_steps)
@@ -120,6 +129,7 @@ def mk(d: Db) -> Engine:
     e.register("sts", sleep_then_step)
     e.register("typed", typed_wf)
     e.register("kid", kid)
+    e.register("streamer", streamer)
     e.register("parent", parent)
     e.register("parent_bad", parent_bad)
     e.register("parent_q", parent_q)
@@ -177,6 +187,24 @@ def test_children() raises:
     _ = d.execute("INSERT INTO workflow_status(id,name,status) VALUES('pq2','parent_q','PENDING')", P())
     assert_true(e.cancel("pq2"))
     assert_equal(e.status("pq2-c0").value(), "CANCELLED")
+
+def test_streams() raises:
+    var d = fresh()
+    var e = mk(d)
+    with assert_raises():
+        _ = e.start("streamer", "s1", "crash")
+    var r1 = read_stream(d, "s1", "s")
+    assert_equal(len(r1.values), 2)
+    assert_false(r1.closed)
+    _ = d.execute("UPDATE workflow_status SET status='PENDING', input='ok' WHERE id='s1'", P())
+    assert_equal(e.recover(), 1)  # replay must not duplicate a and b
+    var r2 = read_stream(d, "s1", "s", r1.next_offset)
+    assert_equal(len(r2.values), 1)
+    assert_equal(r2.values[0], "c")
+    assert_true(r2.closed)
+    var all = read_stream(d, "s1", "s")
+    assert_equal(len(all.values), 3)
+    assert_equal(len(read_stream(d, "s1", "s", all.next_offset).values), 0)
 
 def test_step_errors_retry_and_replay() raises:
     var d = fresh()
@@ -266,6 +294,7 @@ def main() raises:
     test_crash_and_recover()
     test_typed_step()
     test_children()
+    test_streams()
     test_step_errors_retry_and_replay()
     test_queue_priority_concurrency_dedup()
     test_rate_limit()
