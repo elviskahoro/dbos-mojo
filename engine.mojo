@@ -51,7 +51,7 @@ def insert_workflow(
         "created_at,updated_at,deadline,executor_id,started_at,parent_id,app_version)"
         " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
         P(
-            wf_id, name, status, input, queue, priority, dedup_id, now, now, deadline,
+            wf_id, name, status, db.pack(input), queue, priority, dedup_id, now, now, deadline,
             executor, now if status == PENDING else 0, parent_id, app_version,
         ),
     )
@@ -96,7 +96,7 @@ struct Ctx:
             "SELECT name, COALESCE(input,'') FROM workflow_status WHERE id=?", P(wf_id)
         )
         var name = rows[0][0].text()
-        var input = rows[0][1].text()
+        var input = db.unpack(rows[0][1].text())
         if name not in fns[]:
             raise Error("workflow '" + name + "' is not registered")
         var f = fns[][name]
@@ -105,7 +105,7 @@ struct Ctx:
             var out = f(ctx, input)
             _ = db.execute(
                 "UPDATE workflow_status SET status=?, output=?, updated_at=? WHERE id=? AND status=?",
-                P(SUCCESS, out, now_ms(), wf_id, PENDING),
+                P(SUCCESS, db.pack(out), now_ms(), wf_id, PENDING),
             )
             return out
         except e:
@@ -131,7 +131,7 @@ struct Ctx:
         )
         var st = rows[0][0].text()
         if st == SUCCESS:
-            return rows[0][1].text()
+            return db.unpack(rows[0][1].text())
         if st == ERROR or st == CANCELLED or st == MAX_RECOVERY:
             raise Error(st + ": " + rows[0][2].text())
         if st == ENQUEUED:
@@ -222,8 +222,9 @@ struct Ctx:
             if len(rows) > 0:
                 var st = rows[0][0].text()
                 if st == SUCCESS:
-                    self._record(n, "DBOS.getResult", rows[0][1].text(), None)
-                    return rows[0][1].text()
+                    var out = self.db.unpack(rows[0][1].text())
+                    self._record(n, "DBOS.getResult", out, None)
+                    return out
                 if _is_terminal(st):
                     var msg = st + ": " + rows[0][2].text()
                     self._record(n, "DBOS.getResult", "", msg)
@@ -260,7 +261,7 @@ struct Ctx:
         )
         if len(rows) == 0:
             return None
-        return (rows[0][0].text(), rows[0][1].text(), rows[0][2].int() == 1)
+        return (self.db.unpack(rows[0][0].text()), rows[0][1].text(), rows[0][2].int() == 1)
 
     def _record(
         mut self, n: Int, name: String, output: String, error: Optional[String]
@@ -275,7 +276,7 @@ struct Ctx:
             _ = self.db.execute(
                 "INSERT INTO step_output(wf,step,name,output) VALUES(?,?,?,?)"
                 " ON CONFLICT(wf,step) DO NOTHING",
-                P(self.wf_id, n, name, output),
+                P(self.wf_id, n, name, self.db.pack(output)),
             )
 
     def step(
@@ -298,16 +299,22 @@ struct Ctx:
         self._check_live()
         var delay = backoff_ms
         var last = String()
+        var ok = False
+        var result = String()
         for attempt in range(max_attempts):
             try:
-                var out = f(arg)
-                self._record(n, name, out, None)
-                return out
+                result = f(arg)
+                self._record(n, name, result, None)
+                ok = True
+                break
             except e:
                 last = String(e)
                 if attempt + 1 < max_attempts:
                     sleep_ms(delay)
                     delay *= 2
+        if ok:
+            self._check_live()  # a deadline that passed while the step ran stops the workflow now
+            return result
         self._record(n, name, "", last)
         raise Error(last)
 
@@ -627,7 +634,7 @@ struct Engine:
         )
         if len(rows) == 0:
             return None
-        return rows[0][0].text()
+        return self.db.unpack(rows[0][0].text())
 
     def list_workflows(
         mut self, status: String = "", queue: String = "", name: String = ""

@@ -3,6 +3,7 @@ from std.os import getenv
 from db import Db
 from value import P
 from codec import IntC, StringC
+from value import sleep_ms
 from engine import Engine, Ctx, send, get_event, now_ms, read_stream
 
 def url() raises -> String:
@@ -131,6 +132,18 @@ def whoami(mut ctx: Ctx, input: String) raises -> String:
 def whoami2(mut ctx: Ctx, input: String) raises -> String:
     return ctx.authenticated_user() + "/" + ctx.assumed_role()
 
+def big(mut ctx: Ctx, input: String) raises -> String:
+    var s = ctx.step("echo", bump, input)
+    return s + s
+
+def slow(arg: String) raises -> String:
+    sleep_ms(80)
+    return "z"
+
+def slowwf(mut ctx: Ctx, input: String) raises -> String:
+    _ = ctx.step("slow", slow, "")
+    return ctx.step("after", bump, "after")
+
 def mk(d: Db) -> Engine:
     var e = Engine(d)
     e.register("two", two_steps)
@@ -144,6 +157,8 @@ def mk(d: Db) -> Engine:
     e.register("sts", sleep_then_step)
     e.register("typed", typed_wf)
     e.register("kid", kid)
+    e.register("slowwf", slowwf)
+    e.register("big", big)
     e.register("patched", patched)
     e.register("streamer", streamer)
     e.register("parent", parent)
@@ -274,6 +289,23 @@ def test_roles() raises:
     var r: List[String] = ["ops", "dev"]
     assert_equal(e.start("whoami", "w1", user="ann", roles=r), "ann/ops/2|ann/ops")  # child inherits identity
 
+def test_blobs() raises:
+    var d = fresh()
+    d.enable_blobs("/tmp/dbos_mojo_blobs", 20)
+    var e = mk(d)
+    var input = String("x") * 100
+    var out = e.start("big", "b1", input)
+    assert_equal(out, "did-" + input + "did-" + input)
+    assert_equal(e.output("b1").value(), out)
+    var raw = d.query("SELECT input, output FROM workflow_status WHERE id='b1'", P())
+    assert_true(raw[0][0].text().startswith("\x01blob:"))  # database holds references, not payloads
+    assert_true(raw[0][1].text().startswith("\x01blob:"))
+    assert_equal(e.start("big", "b1", input), out)  # idempotent re-start resolves the reference
+    # small values stay inline
+    assert_equal(e.start("kid", "b2", "s"), "k:s")
+    var small = d.query("SELECT output FROM workflow_status WHERE id='b2'", P())
+    assert_equal(small[0][0].text(), "k:s")
+
 def test_step_errors_retry_and_replay() raises:
     var d = fresh()
     var e = mk(d)
@@ -356,6 +388,11 @@ def test_deadline() raises:
         _ = e.start("sts", "dl", timeout_ms=5)
     assert_equal(e.status("dl").value(), "CANCELLED")  # deadline passed during sleep: the next step stopped it
     assert_equal(runs(d, "dl"), 0)
+    # a deadline that expires while a step is running stops the workflow right after that step
+    with assert_raises():
+        _ = e.start("slowwf", "dl2", timeout_ms=20)
+    assert_equal(e.status("dl2").value(), "CANCELLED")
+    assert_equal(runs(d, "after"), 0)
 
 def main() raises:
     test_idempotent_start()
@@ -366,6 +403,7 @@ def main() raises:
     test_patch_and_versions()
     test_debounce()
     test_roles()
+    test_blobs()
     test_step_errors_retry_and_replay()
     test_queue_priority_concurrency_dedup()
     test_rate_limit()

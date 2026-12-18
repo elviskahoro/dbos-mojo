@@ -8,6 +8,7 @@ from std.ffi import OwnedDLHandle, c_int
 from std.memory import ArcPointer
 from store import Store
 from migrations import migrations
+from blobs import BlobStore
 from value import Value, Row, Rows, P
 
 comptime _ROW = 100
@@ -229,9 +230,11 @@ struct _Conn(Movable):
 struct Db(Copyable, Store):
     var conn: ArcPointer[_Conn]
     var in_tx: Bool
+    var blobs: BlobStore
 
     def __init__(out self, url: String) raises:
         self.in_tx = False
+        self.blobs = BlobStore()
         if not (url.startswith("sqlite:") or url.startswith("postgres")):
             raise Error("unsupported database url (want sqlite:<path> or postgresql://...): " + url)
         self.conn = ArcPointer[_Conn](_Conn(url))
@@ -274,6 +277,16 @@ struct Db(Copyable, Store):
         except e:
             self.rollback()
             raise Error(String(e))
+
+    def enable_blobs(mut self, dir: String, threshold: Int) raises:
+        """Store workflow inputs/outputs and step results longer than `threshold` bytes as files in `dir`."""
+        self.blobs = BlobStore(dir, threshold)
+
+    def pack(self, s: String) raises -> String:
+        return self.blobs.pack(s)
+
+    def unpack(self, s: String) raises -> String:
+        return self.blobs.unpack(s)
 
     def schema_version(self) raises -> Int:
         return self.query("SELECT COALESCE(MAX(version),0) FROM schema_version", P())[0][0].int()
