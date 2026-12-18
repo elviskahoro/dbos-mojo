@@ -67,4 +67,8 @@ Postgres (database must be `UTF8`): `DBOS_TEST_URL=postgresql://user@host:5433/d
   - **Interrupting a running step.** Steps run synchronously, so a deadline or cancel takes effect when the step returns, not mid-step.
   - **Pickle/portable-JSON payloads and sharing a database with Python DBOS** (out of scope by design).
 
+## Upstream reference
+
+`vendor/dbos-transact-py` is a [git subtree](https://github.com/git/git/tree/master/contrib/subtree) of the Python SDK (MIT, `dbos-inc/dbos-transact-py`) that this port follows, with its full upstream history. Pull the latest with `scripts/update-upstream.sh` (a tag or branch with `UPSTREAM_REF=...`), then `git diff` the merge to see what to port. Which upstream commit you are on: `git log --grep='git-subtree-dir: vendor/dbos-transact-py' -1`.
+
 More on Mojo 1.3 quirks hit while building this: [docs/notes.md](docs/notes.md).
