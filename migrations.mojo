@@ -69,4 +69,12 @@ def migrations() -> List[List[String]]:
     v6.append("ALTER TABLE workflow_status ADD COLUMN queue_partition_key TEXT")
     v6.append("ALTER TABLE workflow_status ADD COLUMN delay_until BIGINT")
     m.append(v6^)
+
+    # 7: workflow archive log (which finished workflows were copied out, and when they completed)
+    var v7 = List[String]()
+    v7.append(
+        "CREATE TABLE IF NOT EXISTS workflow_archive_log(wf_id TEXT, archive_id TEXT,"
+        " completed_at BIGINT, archived_at BIGINT, PRIMARY KEY(wf_id, archive_id))"
+    )
+    m.append(v7^)
     return m^

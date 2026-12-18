@@ -4,6 +4,7 @@ from db import Db
 from value import P
 from codec import IntC, StringC
 from value import sleep_ms
+from archive import FileArchive, archive_completed, garbage_collect_archived, read_archived
 from admin import delete_workflows, garbage_collect
 from engine import Engine, Ctx, send, get_event, now_ms, read_stream
 
@@ -13,7 +14,7 @@ def url() raises -> String:
 
 def fresh() raises -> Db:
     var d = Db(url())
-    for t in ["object_state", "step_output", "workflow_status", "notifications", "workflow_events", "workflow_streams", "debounces"]:
+    for t in ["object_state", "step_output", "workflow_status", "notifications", "workflow_events", "workflow_streams", "debounces", "workflow_archive_log"]:
         _ = d.execute("DELETE FROM " + t, P())
     return d^
 
@@ -341,6 +342,30 @@ def test_retention() raises:
     assert_true(Bool(e.status("g3")))
     assert_true(Bool(e.status("g4")))
 
+def test_archive() raises:
+    var d = fresh()
+    var e = mk(d)
+    var a = FileArchive("/tmp/dbos_mojo_archive")
+    _ = e.start("streamer", "ar1")
+    _ = e.start("kid", "ar2", "x")
+    e.enqueue("aq", "kid", "ar3", "y")  # active: never archived or deleted
+    # nothing archived yet, so archive-aware retention deletes nothing
+    assert_equal(garbage_collect_archived(d, a, keep_latest=0, older_than_ms=10**15), 0)
+    assert_equal(archive_completed(d, a), 2)
+    assert_equal(archive_completed(d, a), 0)  # idempotent
+    var snap = read_archived(a, "ar1").value()
+    assert_true('"status":"SUCCESS"' in snap)
+    assert_true('"function_name"' in snap)
+    # a workflow that changes after archiving is archived again before it can be deleted
+    _ = d.execute("UPDATE workflow_status SET updated_at=updated_at+1 WHERE id='ar2'", P())
+    assert_equal(garbage_collect_archived(d, a, older_than_ms=10**15), 1)  # only ar1 (current snapshot)
+    assert_true(not Bool(e.status("ar1")))
+    assert_true(Bool(e.status("ar2")))
+    assert_equal(archive_completed(d, a), 1)
+    assert_equal(garbage_collect_archived(d, a, older_than_ms=10**15), 1)
+    assert_true(Bool(e.status("ar3")))
+    assert_true(Bool(read_archived(a, "ar2")))  # still readable from the archive after deletion
+
 def test_step_errors_retry_and_replay() raises:
     var d = fresh()
     var e = mk(d)
@@ -441,6 +466,7 @@ def main() raises:
     test_blobs()
     test_partitions_and_delay()
     test_retention()
+    test_archive()
     test_step_errors_retry_and_replay()
     test_queue_priority_concurrency_dedup()
     test_rate_limit()
