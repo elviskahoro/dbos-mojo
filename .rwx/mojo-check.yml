@@ -28,7 +28,6 @@ tasks:
       repository: https://github.com/elviskahoro/dbos-mojo.git
       ref: ${{ init.commit-sha }}
       fetch-full-depth: true
-      github-token: ${{ github.token }}
   - key: trunk-install
     run: |
       set -euo pipefail
