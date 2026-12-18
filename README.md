@@ -1,6 +1,8 @@
 # dbos-mojo
 
-Native Mojo port of DBOS durable execution (reference: `vendor/dbos-transact-py/dbos`).
+Native [Mojo](https://www.modular.com/mojo) port of [DBOS](https://github.com/dbos-inc/dbos-transact-py) durable execution: workflows, steps, queues, recovery, messaging, streams, child workflows, scheduling, tracing and a CLI/admin server. It has no Python dependency at runtime; SQLite (`libsqlite3`) and Postgres (`libpq`) are called over FFI.
+
+This is an independent port of the Python SDK's behaviour, not affiliated with or endorsed by DBOS, Inc. It does not read or write the Python SDK's database format. Licensed MIT, like the SDK it follows (see [LICENSE](LICENSE)).
 
 | Module | What it is |
 | --- | --- |
@@ -41,6 +43,11 @@ uv venv .venv && uv pip install --python .venv/bin/python mojo --extra-index-url
 MOJO=.venv/bin/mojo ./run-tests.sh
 ```
 
+`test_tracing.mojo` needs [mojo-otel](https://github.com/elviskahoro/mojo-otel) cloned next to this repo (or set `MOJO_OTEL=/path/to/mojo-otel`); it is skipped without it.
+
+```
+```
+
 Postgres (database must be `UTF8`): `DBOS_TEST_URL=postgresql://user@host:5433/db ./run-tests.sh test_engine.mojo test_store.mojo test_codec.mojo`.
 
 ### End-to-end checks
@@ -59,3 +66,5 @@ Postgres (database must be `UTF8`): `DBOS_TEST_URL=postgresql://user@host:5433/d
   - **Kafka consumers.** An optional integration in the Python SDK that wraps a Kafka client library; deliberately left out.
   - **Interrupting a running step.** Steps run synchronously, so a deadline or cancel takes effect when the step returns, not mid-step.
   - **Pickle/portable-JSON payloads and sharing a database with Python DBOS** (out of scope by design).
+
+More on Mojo 1.3 quirks hit while building this: [docs/notes.md](docs/notes.md).

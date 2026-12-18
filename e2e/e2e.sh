@@ -5,7 +5,7 @@
 set -u
 cd "$(dirname "$0")/.."
 M="${MOJO:-mojo}"
-OTEL="${MOJO_OTEL:-../../mojo-otel}"
+OTEL="${MOJO_OTEL:-../mojo-otel}"
 [ -d "$OTEL/src" ] && mkdir -p .deps && ln -sfn "$(cd "$OTEL" && pwd)/src" .deps/mojo_otel
 export E2E_DB="${E2E_DB:-sqlite:/tmp/dbos_e2e.db}"
 fail=0

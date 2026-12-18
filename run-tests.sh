@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Usage: MOJO=/path/to/mojo [MOJO_OTEL=/path/to/mojo-otel] ./run-tests.sh [test files]
-# No Python needed; needs libsqlite3. test_tracing.mojo also needs the mojo-otel repo (default ../../mojo-otel)
+# No Python needed; needs libsqlite3. test_tracing.mojo also needs the mojo-otel repo (default ../mojo-otel)
 # and is skipped without it.
 set -e
 cd "$(dirname "$0")"
-OTEL="${MOJO_OTEL:-../../mojo-otel}"
+OTEL="${MOJO_OTEL:-../mojo-otel}"
 if [ -d "$OTEL/src" ]; then mkdir -p .deps && ln -sfn "$(cd "$OTEL" && pwd)/src" .deps/mojo_otel; fi
 tests=("$@"); [ ${#tests[@]} -eq 0 ] && tests=(test_*.mojo test_cli.sh test_server.sh)
 for t in "${tests[@]}"; do
