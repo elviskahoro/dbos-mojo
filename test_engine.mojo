@@ -82,6 +82,31 @@ def typed_wf(mut ctx: Ctx, input: String) raises -> String:
         raise Error("process died")
     return String(v + 1)
 
+def kid(mut ctx: Ctx, input: String) raises -> String:
+    _ = bump("kid-" + input)
+    if input == "bad":
+        raise Error("kid failed")
+    return "k:" + input
+
+def parent(mut ctx: Ctx, input: String) raises -> String:
+    var a = ctx.start_child("kid", "one")
+    if input == "crash":
+        raise Error("process died")
+    var b = ctx.start_child("kid", "two", child_id="fixed-kid")
+    return a + "," + b
+
+def parent_bad(mut ctx: Ctx, input: String) raises -> String:
+    try:
+        _ = ctx.start_child("kid", "bad")
+    except e:
+        return "caught:" + String(e)
+    return "no"
+
+def parent_q(mut ctx: Ctx, input: String) raises -> String:
+    var id = ctx.enqueue_child("cq", "kid", "q")
+    var r = ctx.get_result(id, 2000)
+    return id + "=" + r.value()
+
 def mk(d: Db) -> Engine:
     var e = Engine(d)
     e.register("two", two_steps)
@@ -94,6 +119,10 @@ def mk(d: Db) -> Engine:
     e.register("waiter2", waiter2)
     e.register("sts", sleep_then_step)
     e.register("typed", typed_wf)
+    e.register("kid", kid)
+    e.register("parent", parent)
+    e.register("parent_bad", parent_bad)
+    e.register("parent_q", parent_q)
     return e^
 
 def test_idempotent_start() raises:
@@ -125,6 +154,29 @@ def test_typed_step() raises:
     assert_equal(e.recover(), 1)
     assert_equal(e.output("t1").value(), "43")
     assert_equal(runs(d, "typed"), 1)  # typed step replayed from its recorded result
+
+def test_children() raises:
+    var d = fresh()
+    var e = mk(d)
+    with assert_raises():
+        _ = e.start("parent", "p1", "crash")
+    _ = d.execute("UPDATE workflow_status SET status='PENDING', input='ok' WHERE id='p1'", P())
+    assert_equal(e.recover(), 1)
+    assert_equal(e.output("p1").value(), "k:one,k:two")
+    assert_equal(runs(d, "kid-one"), 1)  # child not re-run on parent replay
+    assert_equal(e.status("p1-c0").value(), "SUCCESS")
+    assert_equal(e.status("fixed-kid").value(), "SUCCESS")
+    assert_equal(e.start("parent_bad", "p2"), "caught:kid failed")
+    # queued child: dispatched concurrently with the waiting parent, polled by get_result
+    e.enqueue("cq", "kid", "pq1-c0", "q")
+    assert_equal(e.dispatch("cq"), 1)
+    assert_equal(e.start("parent_q", "pq1"), "pq1-c0=k:q")
+    # cancelling a parent cancels its queued children
+    e.enqueue("cq", "kid", "pq2-c0", "z")
+    _ = d.execute("UPDATE workflow_status SET parent_id='pq2' WHERE id='pq2-c0'", P())
+    _ = d.execute("INSERT INTO workflow_status(id,name,status) VALUES('pq2','parent_q','PENDING')", P())
+    assert_true(e.cancel("pq2"))
+    assert_equal(e.status("pq2-c0").value(), "CANCELLED")
 
 def test_step_errors_retry_and_replay() raises:
     var d = fresh()
@@ -213,6 +265,7 @@ def main() raises:
     test_idempotent_start()
     test_crash_and_recover()
     test_typed_step()
+    test_children()
     test_step_errors_retry_and_replay()
     test_queue_priority_concurrency_dedup()
     test_rate_limit()

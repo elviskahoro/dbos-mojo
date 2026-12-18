@@ -8,6 +8,7 @@ Step functions should be idempotent where they touch the outside world (at-least
 as in DBOS).
 """
 from std.collections import Dict
+from std.memory import ArcPointer
 from cron import Cron
 from codec import Codec
 from db import Db
@@ -27,17 +28,184 @@ def _is_terminal(status: String) -> Bool:
     return status == SUCCESS or status == ERROR or status == CANCELLED or status == MAX_RECOVERY
 
 
+def insert_workflow(
+    mut db: Db,
+    executor: String,
+    wf_id: String,
+    name: String,
+    input: String,
+    status: String,
+    queue: String = "",
+    priority: Int = 0,
+    dedup_id: String = "",
+    timeout_ms: Int = 0,
+    parent_id: String = "",
+) raises -> Bool:
+    """Create the status row; False if the id already exists (idempotent start)."""
+    var now = now_ms()
+    var deadline = (now + timeout_ms) if timeout_ms > 0 else 0
+    var n = db.execute(
+        "INSERT INTO workflow_status(id,name,status,input,queue,priority,dedup_id,"
+        "created_at,updated_at,deadline,executor_id,started_at,parent_id)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
+        P(
+            wf_id, name, status, input, queue, priority, dedup_id, now, now, deadline,
+            executor, now if status == PENDING else 0, parent_id,
+        ),
+    )
+    return n == 1
+
+
 struct Ctx:
     """Per-execution context handed to a workflow function."""
 
     var db: Db
     var wf_id: String
     var next_step: Int
+    var executor: String
+    var fns: ArcPointer[Dict[String, def(mut Self, String) raises thin -> String]]
 
-    def __init__(out self, db: Db, wf_id: String):
+    def __init__(
+        out self,
+        db: Db,
+        wf_id: String,
+        executor: String,
+        fns: ArcPointer[Dict[String, def(mut Self, String) raises thin -> String]],
+    ):
         self.db = db.copy()
         self.wf_id = wf_id
         self.next_step = 0
+        self.executor = executor
+        self.fns = fns
+
+    @staticmethod
+    def execute(
+        mut db: Db,
+        executor: String,
+        fns: ArcPointer[Dict[String, def(mut Self, String) raises thin -> String]],
+        wf_id: String,
+    ) raises -> String:
+        """Run (or replay) workflow `wf_id` to completion and persist the outcome."""
+        var rows = db.query(
+            "SELECT name, COALESCE(input,'') FROM workflow_status WHERE id=?", P(wf_id)
+        )
+        var name = rows[0][0].text()
+        var input = rows[0][1].text()
+        if name not in fns[]:
+            raise Error("workflow '" + name + "' is not registered")
+        var f = fns[][name]
+        var ctx = Ctx(db, wf_id, executor, fns)
+        try:
+            var out = f(ctx, input)
+            _ = db.execute(
+                "UPDATE workflow_status SET status=?, output=?, updated_at=? WHERE id=? AND status=?",
+                P(SUCCESS, out, now_ms(), wf_id, PENDING),
+            )
+            return out
+        except e:
+            var msg = String(e)
+            _ = db.execute(
+                "UPDATE workflow_status SET status=?, error=?, updated_at=? WHERE id=? AND status=?",
+                P(ERROR, msg, now_ms(), wf_id, PENDING),
+            )
+            raise Error(msg)
+
+    @staticmethod
+    def finish(
+        mut db: Db,
+        executor: String,
+        fns: ArcPointer[Dict[String, def(mut Self, String) raises thin -> String]],
+        wf_id: String,
+    ) raises -> String:
+        """Result of an already-started workflow, running it if still PENDING."""
+        var rows = db.query(
+            "SELECT status, COALESCE(output,''), COALESCE(error,'') FROM workflow_status WHERE id=?",
+            P(wf_id),
+        )
+        var st = rows[0][0].text()
+        if st == SUCCESS:
+            return rows[0][1].text()
+        if st == ERROR or st == CANCELLED or st == MAX_RECOVERY:
+            raise Error(st + ": " + rows[0][2].text())
+        if st == ENQUEUED:
+            raise Error("workflow " + wf_id + " is enqueued; use dispatch()")
+        return Ctx.execute(db, executor, fns, wf_id)
+
+    def start_child(
+        mut self, name: String, input: String = "", child_id: String = "", timeout_ms: Int = 0
+    ) raises -> String:
+        """Run a child workflow to completion and return its output. The child id is derived from this
+        workflow and step number unless given, so a replay finds the same child; its result is
+        checkpointed in this workflow and a child error re-raises here."""
+        var n = self.next_step
+        self.next_step += 1
+        var rec = self._recorded(n)
+        if rec:
+            var r = rec.value()
+            if r[2]:
+                raise Error(r[1])
+            return r[0]
+        self._check_live()
+        var id = child_id if child_id != "" else self.wf_id + "-c" + String(n)
+        _ = insert_workflow(
+            self.db, self.executor, id, name, input, PENDING, timeout_ms=timeout_ms, parent_id=self.wf_id
+        )
+        try:
+            var out = Ctx.finish(self.db, self.executor, self.fns, id)
+            self._record(n, "DBOS.child:" + name, out, None)
+            return out
+        except e:
+            var msg = String(e)
+            self._record(n, "DBOS.child:" + name, "", msg)
+            raise Error(msg)
+
+    def enqueue_child(
+        mut self, queue: String, name: String, input: String = "", child_id: String = "", priority: Int = 0
+    ) raises -> String:
+        """Enqueue a child on `queue` and return its id (checkpointed); fetch it with `get_result`."""
+        var n = self.next_step
+        self.next_step += 1
+        var rec = self._recorded(n)
+        if rec:
+            return rec.value()[0]
+        self._check_live()
+        var id = child_id if child_id != "" else self.wf_id + "-c" + String(n)
+        _ = insert_workflow(
+            self.db, self.executor, id, name, input, ENQUEUED, queue, priority, parent_id=self.wf_id
+        )
+        self._record(n, "DBOS.enqueueChild:" + name, id, None)
+        return id
+
+    def get_result(mut self, wf_id: String, timeout_ms: Int = 0) raises -> Optional[String]:
+        """Wait (polling) for another workflow to finish; checkpointed, so replays do not wait again.
+        None on timeout; raises if that workflow ended in ERROR/CANCELLED."""
+        var n = self.next_step
+        self.next_step += 1
+        var rec = self._recorded(n)
+        if rec:
+            var r = rec.value()
+            if r[2]:
+                raise Error(r[1])
+            return r[0]
+        var deadline = now_ms() + timeout_ms
+        while True:
+            self._check_live()
+            var rows = self.db.query(
+                "SELECT status, COALESCE(output,''), COALESCE(error,'') FROM workflow_status WHERE id=?",
+                P(wf_id),
+            )
+            if len(rows) > 0:
+                var st = rows[0][0].text()
+                if st == SUCCESS:
+                    self._record(n, "DBOS.getResult", rows[0][1].text(), None)
+                    return rows[0][1].text()
+                if _is_terminal(st):
+                    var msg = st + ": " + rows[0][2].text()
+                    self._record(n, "DBOS.getResult", "", msg)
+                    raise Error(msg)
+            if now_ms() >= deadline:
+                return None
+            sleep_ms(20)
 
     def _check_live(mut self) raises:
         var rows = self.db.query(
@@ -274,15 +442,15 @@ struct Engine:
 
     var db: Db
     var executor: String
-    var fns: Dict[String, WorkflowFn]
+    var fns: ArcPointer[Dict[String, WorkflowFn]]
 
     def __init__(out self, db: Db, executor: String = "local"):
         self.db = db.copy()
         self.executor = executor
-        self.fns = Dict[String, WorkflowFn]()
+        self.fns = ArcPointer[Dict[String, WorkflowFn]](Dict[String, WorkflowFn]())
 
     def register(mut self, name: String, f: WorkflowFn):
-        self.fns[name] = f
+        self.fns[][name] = f
 
     # ---- status ----
     def status(mut self, wf_id: String) raises -> Optional[String]:
@@ -335,60 +503,15 @@ struct Engine:
         dedup_id: String = "",
         timeout_ms: Int = 0,
     ) raises -> Bool:
-        """Create the status row; False if the id already exists (idempotent start)."""
-        var now = now_ms()
-        var deadline = (now + timeout_ms) if timeout_ms > 0 else 0
-        var n = self.db.execute(
-            "INSERT INTO workflow_status(id,name,status,input,queue,priority,dedup_id,"
-            "created_at,updated_at,deadline,executor_id,started_at)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
-            P(
-                wf_id, name, status, input, queue, priority, dedup_id, now, now, deadline,
-                self.executor, now if status == PENDING else 0,
-            ),
+        return insert_workflow(
+            self.db, self.executor, wf_id, name, input, status, queue, priority, dedup_id, timeout_ms
         )
-        return n == 1
 
     def _execute(mut self, wf_id: String) raises -> String:
-        """Run (or replay) workflow `wf_id` to completion and persist the outcome."""
-        var rows = self.db.query(
-            "SELECT name, COALESCE(input,'') FROM workflow_status WHERE id=?", P(wf_id)
-        )
-        var name = rows[0][0].text()
-        var input = rows[0][1].text()
-        if name not in self.fns:
-            raise Error("workflow '" + name + "' is not registered")
-        var f = self.fns[name]
-        var ctx = Ctx(self.db, wf_id)
-        try:
-            var out = f(ctx, input)
-            _ = self.db.execute(
-                "UPDATE workflow_status SET status=?, output=?, updated_at=? WHERE id=? AND status=?",
-                P(SUCCESS, out, now_ms(), wf_id, PENDING),
-            )
-            return out
-        except e:
-            var msg = String(e)
-            _ = self.db.execute(
-                "UPDATE workflow_status SET status=?, error=?, updated_at=? WHERE id=? AND status=?",
-                P(ERROR, msg, now_ms(), wf_id, PENDING),
-            )
-            raise Error(msg)
+        return Ctx.execute(self.db, self.executor, self.fns, wf_id)
 
     def _finish(mut self, wf_id: String) raises -> String:
-        """Return the result of an already-started workflow, running it if still PENDING."""
-        var rows = self.db.query(
-            "SELECT status, COALESCE(output,''), COALESCE(error,'') FROM workflow_status WHERE id=?",
-            P(wf_id),
-        )
-        var st = rows[0][0].text()
-        if st == SUCCESS:
-            return rows[0][1].text()
-        if st == ERROR or st == CANCELLED or st == MAX_RECOVERY:
-            raise Error(st + ": " + rows[0][2].text())
-        if st == ENQUEUED:
-            raise Error("workflow " + wf_id + " is enqueued; use dispatch()")
-        return self._execute(wf_id)
+        return Ctx.finish(self.db, self.executor, self.fns, wf_id)
 
     def start(
         mut self, name: String, wf_id: String, input: String = "", timeout_ms: Int = 0
@@ -516,6 +639,9 @@ struct Engine:
             "UPDATE workflow_status SET status=?, updated_at=? WHERE id=? AND status IN (?,?)",
             P(CANCELLED, now_ms(), wf_id, PENDING, ENQUEUED),
         )
+        var kids = self.db.query("SELECT id FROM workflow_status WHERE parent_id=?", P(wf_id))
+        for k in kids:
+            _ = self.cancel(k[0].text())  # children stop with their parent
         return n == 1
 
     def resume(mut self, wf_id: String) raises -> String:
