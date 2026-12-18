@@ -1,0 +1,132 @@
+[project]
+name = "dbos"
+dynamic = ["version"]
+description = "Ultra-lightweight durable execution in Python"
+authors = [
+    {name = "DBOS, Inc.", email = "contact@dbos.dev"},
+]
+dependencies = [
+    "pyyaml>=6.0.2",
+    "python-dateutil>=2.9.0.post0",
+    "croniter>=6.2.4",
+    "psycopg[binary]>=3.1", # Keep compatibility with 3.1--older Python installations/machines can't always install 3.2
+    "click>=8.1",
+    "sqlalchemy[asyncio]>=2.0.43",
+    "typing-extensions>=4.6",
+]
+requires-python = ">=3.10"
+readme = "README.md"
+license = {text = "MIT"}
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Programming Language :: Python",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Information Technology",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Topic :: Internet",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Database",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Framework :: AsyncIO",
+]
+
+[project.scripts]
+dbos = "dbos.cli.cli:app"
+
+[project.optional-dependencies]
+otel = [
+    "opentelemetry-api>=1.42.0",
+    "opentelemetry-sdk>=1.42.0",
+    "opentelemetry-exporter-otlp-proto-http>=1.42.0",
+    "opentelemetry-instrumentation-logging>=0.63b0",
+]
+validation = [
+    "pydantic>=2.0",
+]
+aiosqlite = [
+    "aiosqlite>=0.20.0",
+]
+pg8000 = [
+    "pg8000>=1.31.5",
+]
+
+[build-system]
+requires = ["pdm-backend"]
+build-backend = "pdm.backend"
+
+[tool.pdm]
+distribution = true
+
+[tool.pdm.build]
+# version/ is the build-time version hook, so it belongs in the sdist only.
+includes = ["dbos/"]
+source-includes = ["tests/", "version/"]
+
+[tool.pdm.version]
+source = "scm"
+version_format = "version:format_version"
+
+[tool.black]
+line-length = 88
+
+[tool.isort]
+profile = "black"
+filter_files = true
+atomic = true
+
+[tool.mypy]
+strict = true
+
+# pg8000 ships no types.
+[[tool.mypy.overrides]]
+module = "pg8000.*"
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+addopts = "-s"
+log_cli_format = "%(asctime)s [%(levelname)8s] (%(name)s:%(filename)s:%(lineno)s) %(message)s"
+log_cli_level = "INFO"
+log_cli = true
+timeout = 120 # Terminate any test that takes longer than 120 seconds
+markers = [
+    "serial: must run with no other test running; excluded from the parallel pass and run on its own",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.3",
+    "mypy>=1.15.0",
+    "pytest-mock>=3.14.0",
+    "types-PyYAML>=6.0.12.20240808",
+    "black>=24.10.0",
+    "pre-commit>=4.0.1",
+    "isort>=5.13.2",
+    "requests>=2.32.3",
+    "types-requests>=2.32.0.20240914",
+    "confluent-kafka==2.15.0",
+    "types-confluent-kafka>=1.2.2",
+    "pdm-backend>=2.4.2",
+    "pytest-asyncio>=0.25.0",
+    "pyright>=1.1.398",
+    "pytest-timeout>=2.3.1",
+    "pytest-xdist>=3.8.0",
+    "inline-snapshot>=0.28.0",
+    "psycopg2-binary>=2.9.11",
+    "pydantic>=2.0",
+    "fastapi>=0.121.0",
+    "uvicorn>=0.35.0",
+    "sqlalchemy-cockroachdb>=2.0.3",
+    "pg8000>=1.31.5",
+    "asyncpg>=0.30.0",
+    "aiosqlite>=0.20.0",
+    "types-python-dateutil>=2.9.0.20260518",
+    "types-croniter>=6.2.4",
+]

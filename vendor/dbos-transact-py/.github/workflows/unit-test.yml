@@ -1,0 +1,219 @@
+name: Run Unit Tests
+
+on:
+    push:
+      branches:
+        - main
+        - release/*
+    pull_request:
+      branches:
+        - main
+        - release/*
+      types:
+        - ready_for_review
+        - opened
+        - reopened
+        - synchronize
+    workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.10', '3.11', '3.12', '3.13', '3.14']
+        dbos-database: ['SQLITE', 'POSTGRES']
+        include:
+          - python-version: '3.10'
+            dbos-database: 'PG8000'
+          - python-version: '3.14'
+            dbos-database: 'PG8000'
+    services:
+      # Postgres service container
+      postgres:
+        image: sibedge/postgres-plv8
+        env:
+          # Specify the password for Postgres superuser.
+          POSTGRES_PASSWORD: a!b@c$d()e*_,/:;=?@ff[]22
+        # Set health checks to wait until postgres has started
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          # Maps tcp port 5432 on service container to the host
+          - 5432:5432
+      # CockroachDB service container
+      cockroachdb:
+        image: cockroachdb/cockroach:latest
+        ports:
+          - 26257:26257
+        env:
+          COCKROACH_ARGS: start-single-node --insecure
+        options: >-
+          --health-cmd "curl -f http://localhost:8080/health?ready=1 || exit 1"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+      # Kafka service container
+      kafka:
+        image: apache/kafka:latest
+        ports:
+          - 9092:9092
+        env:
+          KAFKA_NODE_ID: 1
+          KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+          KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://127.0.0.1:9092
+          KAFKA_PROCESS_ROLES: broker,controller
+          KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+          KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+          KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+          # Every consumer test uses a fresh group; the 3s default delays each one's first message.
+          KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+          CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+        fetch-tags: true
+
+    - name: Setup PDM
+      uses: pdm-project/setup-pdm@v4
+      with:
+        python-version: ${{ matrix.python-version }}
+        architecture: 'x64'
+
+    - name: Install Dependencies
+      run: pdm install
+      working-directory: ./
+
+      # Mypy is the main type-checker used to verify the entire code base.
+    - name: Check Types
+      run: pdm run mypy .
+      working-directory: ./
+
+      # Pyright is used by Pylance, so verify it works with DBOS application code.
+    - name: Check Types With Pyright
+      run: pdm run pyright tests -p pyrightconfig.test.json
+      working-directory: ./
+
+      # A user of pg8000 may exclude psycopg, so nothing on that driver may need it.
+    - name: Uninstall psycopg
+      if: matrix.dbos-database == 'PG8000'
+      run: pdm run python -m ensurepip && pdm run python -m pip uninstall -y psycopg psycopg-binary
+      working-directory: ./
+
+    - name: Run Unit Tests
+      run: pdm run pytest tests -n 8 -m "not serial"
+      working-directory: ./
+      timeout-minutes: 50
+      env:
+        PGPASSWORD: a!b@c$d()e*_,/:;=?@ff[]22
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        DBOS_DATABASE: ${{ matrix.dbos-database }}
+        DBOS_COCKROACHDB_URL: cockroachdb://root@localhost:26257/postgres
+
+      # Tests marked serial need the machine to themselves, so they run after the parallel pass.
+    - name: Run Serial Unit Tests
+      run: pdm run pytest tests -m serial
+      working-directory: ./
+      timeout-minutes: 10
+      env:
+        PGPASSWORD: a!b@c$d()e*_,/:;=?@ff[]22
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        DBOS_DATABASE: ${{ matrix.dbos-database }}
+        DBOS_COCKROACHDB_URL: cockroachdb://root@localhost:26257/postgres
+
+  # Runs the dbos-enterprise suite against this core, pairing with the same-named enterprise branch when one exists.
+  enterprise:
+    runs-on: ubuntu-latest
+    # Fork PRs get no secrets, so the app token cannot be minted there.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        dbos-database: ['SQLITE', 'POSTGRES']
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: a!b@c$d()e*_,/:;=?@ff[]22
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        path: dbos-transact-py
+        fetch-depth: 0
+        fetch-tags: true
+
+    - uses: actions/create-github-app-token@v2
+      id: app
+      with:
+        app-id: ${{ vars.ENTERPRISE_APP_ID }}
+        private-key: ${{ secrets.ENTERPRISE_APP_PRIVATE_KEY }}
+        owner: dbos-inc
+        repositories: dbos-enterprise-py
+
+    - name: Resolve paired enterprise ref
+      id: pair
+      env:
+        TOKEN: ${{ steps.app.outputs.token }}
+        HEAD_REF: ${{ github.head_ref || github.ref_name }}
+        BASE_REF: ${{ github.base_ref }}
+      run: |
+        url="https://x-access-token:$TOKEN@github.com/dbos-inc/dbos-enterprise-py"
+        # Same-named branch first, then the PR's base so a release branch pairs with its own release, then main.
+        for ref in "$HEAD_REF" "$BASE_REF" main; do
+          if [ -n "$ref" ] && git ls-remote --exit-code --heads "$url" "refs/heads/$ref" >/dev/null; then break; fi
+        done
+        echo "Testing against dbos-enterprise-py@$ref"
+        echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+    - uses: actions/checkout@v4
+      with:
+        repository: dbos-inc/dbos-enterprise-py
+        token: ${{ steps.app.outputs.token }}
+        ref: ${{ steps.pair.outputs.ref }}
+        path: dbos-enterprise-py
+        fetch-depth: 0
+        fetch-tags: true
+
+    - name: Setup PDM
+      uses: pdm-project/setup-pdm@v4
+      with:
+        python-version: '3.13'
+        architecture: 'x64'
+
+    # The enterprise lock predates any dependency this core adds, so resolve those while keeping every pin.
+    - name: Install Dependencies
+      run: pdm lock --update-reuse && pdm install
+      working-directory: dbos-enterprise-py
+
+    - name: Check Types
+      run: pdm run mypy .
+      working-directory: dbos-enterprise-py
+
+    - name: Run Unit Tests
+      run: pdm run pytest tests
+      working-directory: dbos-enterprise-py
+      timeout-minutes: 30
+      env:
+        PGPASSWORD: a!b@c$d()e*_,/:;=?@ff[]22
+        DBOS_DATABASE: ${{ matrix.dbos-database }}
