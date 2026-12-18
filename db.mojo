@@ -7,6 +7,7 @@ SQLite and Postgres (`INSERT .. ON CONFLICT .. DO UPDATE`). Writes join the open
 from std.ffi import OwnedDLHandle, c_int
 from std.memory import ArcPointer
 from store import Store
+from migrations import migrations
 from value import Value, Row, Rows, P
 
 comptime _ROW = 100
@@ -256,32 +257,26 @@ struct Db(Copyable, Store):
         self.in_tx = False
 
     def _schema(mut self) raises:
-        var ddl = List[String]()
-        ddl.append(
-            "CREATE TABLE IF NOT EXISTS object_state(name TEXT, id TEXT, key TEXT,"
-            " value TEXT, PRIMARY KEY(name, id, key))"
-        )
-        ddl.append(
-            "CREATE TABLE IF NOT EXISTS step_output(wf TEXT, step INTEGER, name TEXT,"
-            " output TEXT, error TEXT, PRIMARY KEY(wf, step))"
-        )
-        ddl.append(
-            "CREATE TABLE IF NOT EXISTS workflow_status(id TEXT PRIMARY KEY, name TEXT,"
-            " status TEXT, input TEXT, output TEXT, error TEXT, queue TEXT,"
-            " priority INTEGER DEFAULT 0, dedup_id TEXT, created_at BIGINT, started_at BIGINT,"
-            " updated_at BIGINT, deadline BIGINT, recovery_attempts INTEGER DEFAULT 0,"
-            " parent_id TEXT, executor_id TEXT)"
-        )
-        ddl.append(
-            "CREATE TABLE IF NOT EXISTS notifications(seq BIGINT PRIMARY KEY,"
-            " dest TEXT, topic TEXT, message TEXT, created_at BIGINT)"
-        )
-        ddl.append(
-            "CREATE TABLE IF NOT EXISTS workflow_events(wf TEXT, key TEXT, value TEXT,"
-            " PRIMARY KEY(wf, key))"
-        )
-        for s in ddl:
-            self.conn[].exec(s)
+        """Apply pending migrations (see migrations.mojo), serialized across processes."""
+        self.conn[].exec("CREATE TABLE IF NOT EXISTS schema_version(version INTEGER)")
+        var ms = migrations()
+        self.begin()
+        try:
+            if self.conn[].pg:
+                _ = self.query("SELECT pg_advisory_xact_lock(7283001)", P())
+            var rows = self.query("SELECT COALESCE(MAX(version),0) FROM schema_version", P())
+            var cur = rows[0][0].int()
+            for v in range(cur, len(ms)):
+                for stmt in ms[v]:
+                    self.conn[].exec(stmt)
+                _ = self.execute("INSERT INTO schema_version VALUES(?)", P(v + 1))
+            self.commit()
+        except e:
+            self.rollback()
+            raise Error(String(e))
+
+    def schema_version(self) raises -> Int:
+        return self.query("SELECT COALESCE(MAX(version),0) FROM schema_version", P())[0][0].int()
 
     # ---- Store (object state + step checkpoints) ----
     def set(mut self, name: String, oid: String, key: String, value: String) raises:
