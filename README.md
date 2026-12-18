@@ -5,7 +5,7 @@ Native Mojo port of DBOS durable execution (reference: `vendor/dbos-transact-py/
 | Module | What it is |
 | --- | --- |
 | `engine.mojo` | `Engine` + `Ctx`: workflows, steps (retries, recorded errors), durable sleep, send/recv, events, queues (priority, dedup, worker/global concurrency, rate limit), recovery, cancel/resume/fork, deadlines, cron scheduling |
-| `db.mojo` | `Db`: native SQL backend, SQLite through `libsqlite3` FFI (`sqlite:<path>`). No Python. Postgres via `libpq` is the next backend |
+| `db.mojo` | `Db`: native SQL backend over FFI, no Python: SQLite via `libsqlite3` (`sqlite:<path>`) or Postgres via `libpq` (`postgresql://...`) |
 | `value.mojo` | `Value` (NULL/int/text), `P(...)` parameter lists, native clock (`now_ms`, `sleep_ms`) |
 | `cron.mojo` | 5-field cron (`*`, `*/n`, ranges, lists), UTC, POSIX day-of-month/day-of-week rule |
 | `json.mojo` | JSON for flat string lists/objects |
@@ -29,12 +29,14 @@ _ = e.recover()                               # after a crash: resume PENDING wo
 
 ## Setup and tests
 
-Pure Mojo plus `libsqlite3.so.0` on the loader path; no Python at runtime.
+Pure Mojo plus `libsqlite3.so.0` (and `libpq.so.5` for Postgres) on the loader path; no Python at runtime.
 
 ```
 uv venv .venv && uv pip install --python .venv/bin/python mojo --extra-index-url https://modular.gateway.scarf.sh/simple/
 MOJO=.venv/bin/mojo ./run-tests.sh
 ```
+
+Postgres (database must be `UTF8`): `DBOS_TEST_URL=postgresql://user@host:5433/db ./run-tests.sh test_engine.mojo test_store.mojo test_codec.mojo`.
 
 ## Differences from DBOS / not ported
 

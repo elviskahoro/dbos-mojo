@@ -1,6 +1,6 @@
-"""Native SQL backend: SQLite through `libsqlite3` (FFI), no Python.
+"""Native SQL backend over FFI, no Python: SQLite (`libsqlite3`) or Postgres (`libpq`).
 
-`Db("sqlite:/path.db")` / `Db("sqlite::memory:")`. SQL uses `?` placeholders and only constructs valid in
+`Db("sqlite:/path.db")` / `Db("sqlite::memory:")` / `Db("postgresql://user@host/db")`. SQL uses `?` placeholders and only constructs valid in
 SQLite and Postgres (`INSERT .. ON CONFLICT .. DO UPDATE`). Writes join the open transaction
 (`begin` .. `commit`) or autocommit when none is open. `Db` is cheap to copy: copies share one connection.
 """
@@ -42,13 +42,50 @@ def _cstr0(addr: Int) -> String:
     return _cstr(addr, n)
 
 
+def _open_pq() raises -> OwnedDLHandle:
+    try:
+        return OwnedDLHandle("libpq.so.5")
+    except:
+        return OwnedDLHandle("libpq.so.private17-5")  # Amazon Linux's private libpq
+
+
+def _pg_sql(sql: String) -> String:
+    """`?` placeholders -> `$1, $2, ...` (outside single-quoted literals)."""
+    var out = String()
+    var n = 0
+    var quoted = False
+    for c in sql.codepoint_slices():
+        if c == "'":
+            quoted = not quoted
+            out += c
+        elif c == "?" and not quoted:
+            n += 1
+            out += "$" + String(n)
+        else:
+            out += c
+    return out
+
+
 struct _Conn(Movable):
     var lib: OwnedDLHandle
     var h: Int
+    var pg: Bool
 
-    def __init__(out self, path: String) raises:
-        self.lib = OwnedDLHandle("libsqlite3.so.0")
+    def __init__(out self, url: String) raises:
+        self.pg = url.startswith("postgres")
         self.h = 0
+        if self.pg:
+            self.lib = _open_pq()
+            var u = _cbuf(url)
+            self.h = self.lib.call["PQconnectdb", Int](Int(u.unsafe_ptr()))
+            _ = len(u)
+            if self.h == 0 or Int(self.lib.call["PQstatus", c_int](self.h)) != 0:
+                var m = self._err()
+                raise Error("postgres connect failed: " + m)
+            self.exec("SET client_min_messages = warning")
+            return
+        var path = String(url[byte = 7 :])
+        self.lib = OwnedDLHandle("libsqlite3.so.0")
         var slot = List[Int](length=1, fill=0)
         var p = _cbuf(path)
         var rc = self.lib.call["sqlite3_open", c_int](Int(p.unsafe_ptr()), Int(slot.unsafe_ptr()))
@@ -61,19 +98,78 @@ struct _Conn(Movable):
 
     def __deinit__(deinit self):
         if self.h != 0:
-            _ = self.lib.call["sqlite3_close", c_int](self.h)
+            if self.pg:
+                _ = self.lib.call["PQfinish", Int](self.h)
+            else:
+                _ = self.lib.call["sqlite3_close", c_int](self.h)
 
     def _err(self) -> String:
+        if self.pg:
+            return _cstr0(self.lib.call["PQerrorMessage", Int](self.h))
         return _cstr0(self.lib.call["sqlite3_errmsg", Int](self.h))
 
+    def _pg_run(self, sql: String, args: List[Value], collect: Bool) raises -> Tuple[Rows, Int]:
+        var q = _cbuf(_pg_sql(sql))
+        var bufs = List[List[UInt8]]()
+        var ptrs = List[Int](length=len(args) + 1, fill=0)
+        for i in range(len(args)):
+            if args[i].kind == 0:
+                bufs.append(List[UInt8]())
+            else:
+                bufs.append(_cbuf(args[i].text()))
+        for i in range(len(args)):
+            if args[i].kind != 0:
+                ptrs[i] = Int(bufs[i].unsafe_ptr())
+        var res = self.lib.call["PQexecParams", Int](
+            self.h, Int(q.unsafe_ptr()), c_int(len(args)), 0, Int(ptrs.unsafe_ptr()), 0, 0, c_int(0)
+        )
+        _ = len(q)
+        _ = len(bufs)
+        _ = len(ptrs)
+        if res == 0:
+            raise Error("postgres: " + self._err() + " in: " + sql)
+        var st = Int(self.lib.call["PQresultStatus", c_int](res))
+        if st != 1 and st != 2:
+            var m = _cstr0(self.lib.call["PQresultErrorMessage", Int](res))
+            _ = self.lib.call["PQclear", Int](res)
+            raise Error("postgres: " + m + " in: " + sql)
+        var rows = Rows()
+        if st == 2 and collect:
+            var nr = Int(self.lib.call["PQntuples", c_int](res))
+            var nc = Int(self.lib.call["PQnfields", c_int](res))
+            for r in range(nr):
+                var row = Row()
+                for c in range(nc):
+                    if Int(self.lib.call["PQgetisnull", c_int](res, c_int(r), c_int(c))) == 1:
+                        row.append(Value())
+                    else:
+                        row.append(Value(_cstr0(self.lib.call["PQgetvalue", Int](res, c_int(r), c_int(c)))))
+                rows.append(row^)
+        var ct = _cstr0(self.lib.call["PQcmdTuples", Int](res))
+        var aff = Int(ct) if ct.byte_length() > 0 else 0
+        _ = self.lib.call["PQclear", Int](res)
+        return (rows^, aff)
+
     def exec(self, sql: String) raises:
+        if self.pg:
+            var q = _cbuf(sql)
+            var res = self.lib.call["PQexec", Int](self.h, Int(q.unsafe_ptr()))
+            _ = len(q)
+            var st = Int(self.lib.call["PQresultStatus", c_int](res)) if res != 0 else 7
+            if res != 0:
+                _ = self.lib.call["PQclear", Int](res)
+            if st != 1 and st != 2:
+                raise Error("postgres: " + self._err() + " in: " + sql)
+            return
         var p = _cbuf(sql)
         var rc = self.lib.call["sqlite3_exec", c_int](self.h, Int(p.unsafe_ptr()), 0, 0, 0)
         _ = len(p)
         if rc != 0:
             raise Error("sqlite: " + self._err() + " in: " + sql)
 
-    def run(self, sql: String, args: List[Value], collect: Bool) raises -> Rows:
+    def run(self, sql: String, args: List[Value], collect: Bool) raises -> Tuple[Rows, Int]:
+        if self.pg:
+            return self._pg_run(sql, args, collect)
         var p = _cbuf(sql)
         var slot = List[Int](length=1, fill=0)
         var rc = self.lib.call["sqlite3_prepare_v2", c_int](
@@ -125,10 +221,8 @@ struct _Conn(Movable):
             _ = self.lib.call["sqlite3_finalize", c_int](st)
             raise Error(String(e))
         _ = self.lib.call["sqlite3_finalize", c_int](st)
-        return rows^
-
-    def changes(self) -> Int:
-        return Int(self.lib.call["sqlite3_changes", c_int](self.h))
+        var aff = Int(self.lib.call["sqlite3_changes", c_int](self.h))
+        return (rows^, aff)
 
 
 struct Db(Copyable, Store):
@@ -137,21 +231,20 @@ struct Db(Copyable, Store):
 
     def __init__(out self, url: String) raises:
         self.in_tx = False
-        if not url.startswith("sqlite:"):
-            raise Error("unsupported database url (native backend supports sqlite:<path>): " + url)
-        self.conn = ArcPointer[_Conn](_Conn(String(url[byte = 7 :])))
+        if not (url.startswith("sqlite:") or url.startswith("postgres")):
+            raise Error("unsupported database url (want sqlite:<path> or postgresql://...): " + url)
+        self.conn = ArcPointer[_Conn](_Conn(url))
         self._schema()
 
     def execute(mut self, sql: String, args: List[Value]) raises -> Int:
         """Run a write; returns the affected row count."""
-        _ = self.conn[].run(sql, args, False)
-        return self.conn[].changes()
+        return self.conn[].run(sql, args, False)[1]
 
     def query(self, sql: String, args: List[Value]) raises -> Rows:
-        return self.conn[].run(sql, args, True)
+        return self.conn[].run(sql, args, True)[0].copy()
 
     def begin(mut self) raises:
-        self.conn[].exec("BEGIN IMMEDIATE")
+        self.conn[].exec("BEGIN" if self.conn[].pg else "BEGIN IMMEDIATE")
         self.in_tx = True
 
     def commit(mut self) raises:
