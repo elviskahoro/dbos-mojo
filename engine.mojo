@@ -11,6 +11,7 @@ from std.collections import Dict
 from std.memory import ArcPointer
 from cron import Cron
 from codec import Codec
+from admin import cancel_workflow
 from db import Db
 from json import encode_list, decode_list
 from value import Value, P, now_ns, now_ms, sleep_ms
@@ -817,15 +818,8 @@ struct Engine:
         return len(todo)
 
     def cancel(mut self, wf_id: String) raises -> Bool:
-        """Cancel a workflow that has not finished; it stops at its next step."""
-        var n = self.db.execute(
-            "UPDATE workflow_status SET status=?, updated_at=? WHERE id=? AND status IN (?,?)",
-            P(CANCELLED, now_ms(), wf_id, PENDING, ENQUEUED),
-        )
-        var kids = self.db.query("SELECT id FROM workflow_status WHERE parent_id=?", P(wf_id))
-        for k in kids:
-            _ = self.cancel(k[0].text())  # children stop with their parent
-        return n == 1
+        """Cancel a workflow that has not finished (and its children); it stops at its next step."""
+        return cancel_workflow(self.db, wf_id)
 
     def resume(mut self, wf_id: String) raises -> String:
         """Restart a cancelled / recovery-exceeded workflow from its last completed step."""
